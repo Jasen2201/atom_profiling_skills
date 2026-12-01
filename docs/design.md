@@ -42,7 +42,10 @@ fallback collection ran, which scrapes `/metrics` only.
 
 ```mermaid
 flowchart TD
-  H[L1 handoff or user instruction: instance, regime, baseline] --> Q{task authorises a window?}
+  H[L1 handoff or user instruction: instance, regime, baseline] --> X{user names existing traces?}
+  X -->|yes, local or host:path as S6| EX[newest trace per rank dir into inputs/; window and polluted interval null]
+  EX --> S
+  X -->|no| Q{task authorises a window?}
   Q -->|no| ASK[ask the user] --> W
   Q -->|yes| W[l2_window.py: POST /start_profile, 3-5 s, POST /stop_profile]
   W --> WJ[artifacts/l2_window.json: times, polluted interval, trace_dir per rank]
@@ -61,10 +64,12 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-  H[L2 handoff: kernel, grid, shapes, TP, server env] --> D{ATT decoder present?}
+  H[L2 handoff: kernel, grid, shapes, TP, step label, server env] --> MA[l3_one_step.py maps the step label to --bs, --input-length, --output-length]
+  MA --> D{ATT decoder present?}
   D -->|no| ASK[ask, then download 0.1.6 into /workspace/.cache] --> GP
-  D -->|yes| GP[pick TP idle GPUs from rocm-smi; g0 is rank 0]
-  GP --> RUN[whole tree: rocprofv3 --kernel-trace --att --att-gpu-index g0 --pmc, kernel regex, -o run_%pid%, shutdown timeout 600 s, -- l3_one_step.py with the server's env]
+  D -->|yes| GP{TP idle GPUs in rocm-smi?}
+  GP -->|no| STOP[stop and ask the user]
+  GP -->|yes, g0 is rank 0| RUN[whole tree: rocprofv3 --kernel-trace --att --att-gpu-index g0 --pmc, kernel regex, -o run_%pid%, shutdown timeout 600 s, -- l3_one_step.py with the server's env]
   RUN --> O[artifacts/rocprof: rank 0 stats CSVs and ui_output dirs, one rocpd db per process]
   O --> PK[pick the traced dispatch with the handoff's grid]
   PK --> AS[l3_att_summary.py: hotspots and stall classes]
@@ -152,8 +157,9 @@ Basis: reference: jgong5/skills `skills/agent-team/design.md` reads
 copies that drift (principle: Reuse existing code and dependencies first).
 
 **D3. Shared code.** One module `shared/atomprof.py` with `atom_root()`,
-`fetch()`, `clock_offset()`, `read_findings()` and `REQUIRED`, the per-layer
-handoff keys and types. Skill scripts and `tools/accept.py` import it by path.
+`fetch()`, `clock_offset()`, `read_findings()`, `redact_env()` (D21) and
+`REQUIRED`, the per-layer handoff keys and types. Skill scripts and
+`tools/accept.py` import it by path.
 Once built, `REQUIRED` is the source of truth for the keys listed under D6 and
 `conventions.md` points to it. Basis: principle: Reuse existing code and
 dependencies first; rules.md asks for a fact that must stay in step with code
@@ -188,8 +194,8 @@ Schema plus `jsonschema`, a new dependency for key and type checks.
 
 | Layer | Required keys (nested keys after the colon) |
 |---|---|
-| l1 | `inputs`; `e2e`: `ttft_split_ms` (routing, prefill_queue, prefill_forward, kv_transfer_wait, first_decode; null where the topology has none), `itl_vs_batch`, `throughput`; `anomalies` (start_us, end_us, role, instance, series, regime); `forward_verdict`: `verdict` inside or outside, `itl_forward_share`, `ttft_forward_share`; `clock_offsets` (host, offset_us, uncertainty_us, method); `intrusions`; `timeline`; `l2_handoff`: role, instance, suggested_window_s, step_regime, baseline_forward_ms; `viewers` |
-| l2 | `capture`: instance, window, polluted_interval, server_profiler_flags, server_env, inflation, l1_baseline_forward_ms; `ranks` (rank, trace); `rank_steps` (rank, steps, step_ms, compute_ms, collective_ms, wait_ms, straggler, dummy_share); `breakdown`: rank, categories, top_kernels, overlap_ms, graph_mode, launch_gap_share; `kernel_verdict`; `l3_handoff`: kernel, grid, block, registers, lds_bytes, time_share, shapes, shapes_source, step_regime, tp, dcp, family, server_env; `intrusions`; `viewers` |
+| l1 | `inputs`; `e2e`: `ttft_split_ms` (routing, prefill_queue, prefill_forward, kv_transfer_wait, first_decode; null where the topology has none), `itl_vs_batch`, `throughput`; `anomalies` (start_us, end_us, role, instance, series, regime); `forward_verdict`: `verdict` inside or outside, `itl_forward_share`, `ttft_forward_share`, `ttft_queue_share`; `clock_offsets` (host, offset_us, uncertainty_us, method); `intrusions`; `timeline`; `l2_handoff`: role, instance, suggested_window_s, step_regime, baseline_forward_ms; `viewers` |
+| l2 | `capture`: instance, window, polluted_interval, server_profiler_flags, server_pid, server_env, inflation, l1_baseline_forward_ms; `ranks` (rank, trace); `rank_steps` (rank, steps, step_ms, compute_ms, collective_ms, wait_ms, straggler, dummy_share); `breakdown`: rank, categories, top_kernels, overlap_ms, graph_mode, launch_gap_share; `kernel_verdict`; `l3_handoff`: kernel, grid, block, registers, lds_bytes, time_share, shapes, shapes_source, step_regime, tp, dcp, family, server_env; `intrusions`; `viewers` |
 | l3 | `run`: venue (in_situ, in_service, standalone), command, tool_flags, arch, consistency, perturbation; `pipeline`: any of att, counters, roofline, mono, ktrace; `verdict`: class, evidence; `directions` (text, confidence); `intrusions`; `viewers` |
 
 `intrusions` records each profiler window, download and install with the
@@ -255,6 +261,13 @@ publish_report` writes `report-data.json`; its TSDB lives in a
 otherwise downloads into the temporary directory each run. Rejected: an own
 `/metrics` scraper for (3), new code and a second input format.
 
+Case (3) starts a Prometheus process from L1, which principle: Observe; only
+L3 launches reserves for L3. Goal 2 settles it: L1 "collects a bounded
+interval itself only as a fallback", and the principle cites Goal 2 as its
+source. The settlement stays narrow: (3) runs only after the user agrees, for
+a bounded N, starts no ATOM process, only reads `/metrics`, and is recorded in
+`intrusions`.
+
 **D13. Timeline builder.** `l1_timeline.py` loads ATOM's
 `.github/scripts/aiperf_to_chrome_trace.py` from ATOM_ROOT with `importlib`,
 as `generate_aiperf_traces.py: load_converter` does, calls `build_trace`, adds
@@ -283,10 +296,13 @@ prefill queue = `<role>_queue_time`; prefill forward =
 `<role>_request_gpu_forward`; PD KV wait = `pd_kv_transfer`; first decode =
 `decode_ttft` minus the KV wait (PD only); ITL against `decode_batch_size`.
 Verdict: forward share of ITL = decode `<role>_gpu_forward` mean over
-`decode_itl` mean, and of TTFT = (queue + prefill forward) over TTFT;
-"inside" when forward time is the larger part, both ratios reported. Basis:
-code: `export_report.py` defines those panel ids, with roles `("standalone",)`
-when aggregated; `atom/metrics/gpu.py: GPUForwardMetrics` keeps histograms
+`decode_itl` mean, and of TTFT = prefill forward over TTFT, with the queue
+share = queue over TTFT reported apart; TTFT is `api_ttft` when aggregated
+and `mesh_ttft` under PD; "inside" when forward time is the larger part, all
+three ratios reported. Basis: code: `export_report.py: latency_panels_for`
+defines `api_ttft` for a standalone deployment and `mesh_ttft` otherwise;
+`export_report.py: panels_for` defines the role panels, with roles
+`("standalone",)` when aggregated; `atom/metrics/gpu.py: GPUForwardMetrics` keeps histograms
 only. Rejected: a busy fraction from `rate(atom:gpu_forward_seconds_sum)`,
 which needs the live TSDB that D12 (1) no longer has.
 
@@ -323,6 +339,15 @@ ranks in the response. Basis: code: `ModelRunner.start_profiler` names files
 set in `ModelRunner.__init__`); ATOM's `capture-trace` SKILL.md warns the
 directory keeps earlier traces. Rejected: copying the whole profiler
 directory, which picks up earlier windows and capture traces.
+
+When the user names existing traces, a local profiler directory or
+`host:path` fetched as D8 does, L2 opens no window: it takes the newest
+`*_ts_*.pt.trace.json.gz` per rank directory, or the files the user names.
+Then `capture.window`, `polluted_interval` and `server_pid` are null,
+`server_profiler_flags` come from the `Input Dims` check alone (D21),
+`inflation` is null unless an L1 baseline is given, and `intrusions` lists no
+window. Basis: Goal 3 allows reading existing traces; S6 fetches them.
+Rejected: every trace in each rank directory, which mixes windows.
 
 **D19. Rank x step table.** `l2_steps.py` loads, from ATOM_ROOT by path,
 `tools/analyze_trace_summary.py` (`load_trace_events`, `parse_label`) and
@@ -363,6 +388,11 @@ accelerator for large traces only. Low confidence (see below).
 **D21. Capture context and derived shapes.** Server profiler flags and the
 server environment from `/proc/<server pid>/environ` when local (asked
 otherwise), cross-checked by the absence of `Input Dims` on `cpu_op` events;
+the environment passes through `atomprof.redact_env()`, which replaces the
+value of every name matching `TOKEN`, `KEY`, `SECRET` or `PASSWORD`
+(case-insensitive) with `<redacted>`, and `server_pid` keeps the pid for
+L3 (D23); `step_regime` in the L3 handoff is the label of the step the
+kernel was timed in, verbatim;
 inflation = window mean step time of the matching kind over L1's
 `baseline_forward_ms`; shapes derived from the label's `bs`, `tok`, `ctx`
 with the model's `config.json` and TP, marked `shapes_source: derived`, or
@@ -370,15 +400,25 @@ taken from `--mark-trace` capture traces when they exist. Basis: code:
 `ModelRunner.start_profiler` reads `ATOM_PROFILER_RECORD_SHAPES`,
 `_WITH_STACK`, `_PROFILE_MEMORY`, `_MORE` from the server environment;
 `ModelRunner.start_capture_profiler` writes
-`capture_traces/bs_<bs>_q_<q>_rank<r>.json.gz` only with `--mark-trace`.
-principle: No host-side cost by default. Rejected: asking for a relaunch with
-`ATOM_PROFILER_RECORD_SHAPES=1`, which L2 may not do (Goal 3).
+`capture_traces/bs_<bs>_q_<q>_rank<r>.json.gz` only with `--mark-trace`;
+ATOM `atom/config.py` reads `HF_TOKEN` from the environment, and findings are
+written for humans to share (Goal 5). principle: No host-side cost by default.
+Rejected: asking for a relaunch with `ATOM_PROFILER_RECORD_SHAPES=1`, which
+L2 may not do (Goal 3); recording only `ATOM_*` names, which drops what L3
+replays (D23).
 
 ### L3
 
 **D22. One-step runner.** `l3_one_step.py` adds ATOM's
 `EngineArgs.add_cli_args` plus `--bs`, `--input-length`, `--output-length`
-(1 for a prefill regime, 2 for decode), builds the engine with
+and `--from-label <step_regime>`, which sets the other three from the
+handoff's step label: `prefill[bs=B tok=T ...]` gives `--bs B
+--input-length T/B` rounded, output length 1; `eager_decode[bs=B ...
+ctx=C]` gives `--bs B`, the mean of C as input length, output length 2;
+CUDAGraph `decode[bs=R/G ...]` or `decode[bs=G ...]` gives `--bs G`, the
+graph's rows its kernels ran at, the user's input length or else 1024,
+output length 2. The step L3 reads is the run's only prefill, or its decode
+step. It builds the engine with
 `EngineArgs.from_cli_args(...).create_engine()`, calls `generate` once with
 `SamplingParams(max_tokens=<output length>, ignore_eos=True)` under a
 `__main__` guard, and starts no profiler. It runs with `--enforce-eager` and
@@ -390,16 +430,26 @@ run kineto inside rocprofv3; measured: a runner without the `__main__` guard
 died in `multiprocessing.spawn._check_not_importing_main` when the engine
 spawned workers. Eager mode keeps CUDAGraph capture at engine start from
 dispatching the target kernel once per captured batch size under ATT.
-Rejected: `profile_offline.py` as is, a second profiler in the process.
+code: `atom/model_engine/run_labels.py: build_run_label` writes `bs=<real>/<graph>`
+on the CUDAGraph path when the graph is padded, the eager path's scheduled
+`bs` and `ctx`, and no `ctx` on the CUDAGraph path; an eager run at the real
+batch would dispatch another grid than the graph replay did. Rejected:
+`profile_offline.py` as is, a second profiler in the process; the agent
+choosing `--bs` and `--input-length` per run, a mapping retyped each time
+and untested.
 
 **D23. Environment and GPUs of the in-situ run.** L3 replays the served
 instance's whole environment that L2 recorded (`server_env`), minus
 `ATOM_PROFILER_*`, `ATOM_MONO_TIMELINE` (unless the mono venue asks for it)
 and the device-visibility variables (`HIP_VISIBLE_DEVICES`,
 `ROCR_VISIBLE_DEVICES`, `CUDA_VISIBLE_DEVICES`), and asks for it when no L2
-findings exist. It sets `HIP_VISIBLE_DEVICES` to TP GPUs that `rocm-smi`
+findings exist. A value L2 redacted is re-read from
+`/proc/<server_pid>/environ` when that process still runs on this host, and
+asked for otherwise; `run.command` records the environment through
+`redact_env()`. It sets `HIP_VISIBLE_DEVICES` to TP GPUs that `rocm-smi`
 shows idle, never the served instance's, which still hold its weights, and
-records them in `run.command`. Basis: measured: the container's default
+records them in `run.command`; with fewer than TP idle GPUs it stops and asks
+the user, never picking a busy one. Basis: measured: the container's default
 environment failed to start `/workspace/ATOM`, each time for another reason:
 the installed aiter lacks `aiter.ops.topk._FLYDSL_HERD_MAX_M`; the installed
 flydsl is 0.3.1 against ATOM's required 0.5.0 or later; and gpt-oss MXFP4 on
@@ -463,10 +513,11 @@ when the container is recreated.
 **D25a. Which dispatch L3 reads.** rocprofv3 traces, with ATT and PMC,
 the first dispatch of each kernel symbol (`kernel_id`) the regex matches.
 L3 reads the traced dispatch on rank 0 whose grid and block equal the
-handoff's. When none does, because the regime's shape reused a symbol an
-earlier pass of the run dispatched first, findings name the grid ATT traced
-against the handoff's, mark the verdict unconfirmed for that shape, and
-offer the standalone repro (D29) at the handoff's shapes. Basis: reference:
+handoff's. How the run traces that dispatch when an earlier pass, such as
+the engine warmup, dispatched its symbol first at another grid waits on
+spike [#11](https://github.com/jgong5/atom_profiling_skills/issues/11);
+D24's launch gains the options it names. Until then, a run with no matching
+traced dispatch fails A5. Basis: reference:
 [rocprofiler-sdk thread trace](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/latest/how-to/using-thread-trace.html)
 says only the first instance of a repeated kernel is traced; measured on
 spike #7's rank 0 db (bs 1, 128 tokens, output length 1): six symbols of
@@ -474,10 +525,11 @@ the target over three passes, one grid each, all six traced;
 measured while revising this design (bs 8, 1024 tokens, output length 2,
 D24's launch with three counters, exit 0 in 300 s): the decode-sized symbol
 was traced at its only grid, but the 8192-token prefill reused the engine
-warmup's symbol at another grid and got no ATT. Rejected:
-`--kernel-iteration-range` to trace a later dispatch, which in one run
-under D24's launch aborted rank 0 with `Failed to iterate ATT data` (HSA
-error 4118) right after its first trace and left the tree hung.
+warmup's symbol at another grid and got no ATT; adding
+`--kernel-iteration-range [36]` aborted rank 0 with `Failed to iterate ATT
+data` (HSA error 4118) right after its first trace and left the tree hung,
+in one undiagnosed run. Rejected: cutting a later dispatch from scope, which
+fails A5 whenever the handoff's dispatch is not its symbol's first.
 
 **D26. ATT summary.** `l3_att_summary.py <rocprof dir>` reads each
 `stats_ui_output_agent_*_dispatch_*.csv` (`CodeObj, Vaddr, Instruction,
@@ -579,8 +631,10 @@ the artifacts the block names: l1, the timeline parses, holds AIPerf `X`
 events and `C` counter events, every `ts` lies in 1e15-1e17 (epoch
 microseconds), `intrusions` is empty, each clock offset has a method; l2, one
 trace per listed rank under `inputs/`, no `ATOM_PROFILER_*` flag set to 1,
-polluted interval start before end, a rank x step row per rank, and an L3
-handoff with kernel, grid, block and shapes; l3, by venue, in-situ needs the
+when `capture.window` is set a polluted interval with start before end, else
+no window in `intrusions`, a rank x step row per rank, an L3 handoff with
+kernel, grid, block and shapes, and every `server_env` value under a name
+`redact_env()` matches equal to `<redacted>`; l3, by venue, in-situ needs the
 stats CSV of the picked dispatch, non-empty hotspots and counters and a
 consistency result,
 standalone needs a repro command and, when `ktrace` is set, a `.pftrace.gz`
@@ -636,8 +690,14 @@ whole-tree `rocprofv3 --kernel-trace --pmc --att` with `-o run_%pid%`, the
 `rocm-smi` index for `--att-gpu-index` and `ATOM_SHUTDOWN_TIMEOUT_S=600`
 collects rank 0's decoded ATT and PMC from the gpt-oss-120b TP4 one-step
 engine with a clean exit, 5 of 5 runs; `--attach` failed. D22, D23, D24,
-D25a, D27 and D28 rest on it. No sync issue: this repository forks no
-upstream, and every ATOM interface used exists at `adc8f9d8e4`.
+D25a, D27 and D28 rest on it.
+
+Spike [#11](https://github.com/jgong5/atom_profiling_skills/issues/11),
+open: which rocprofv3 options trace, with ATT and PMC, a dispatch that is not
+its kernel symbol's first. D25a and D24's option set wait on it.
+
+No sync issue: this repository forks no upstream, and every ATOM interface
+used exists at `adc8f9d8e4`.
 
 Environment findings for the acceptor, both open for the owner and neither
 blocking the design:
@@ -658,10 +718,8 @@ the shared module, the scripts of each layer, `tools/accept.py`, README and
 tests.
 
 **Scope and non-goals.** As #1. In addition: no installer code (D10), no
-OTLP converter (D14), no counter-measured roofline (D27), no ATT of a dispatch whose kernel
-symbol an earlier pass dispatched first (D25a, offered as a standalone
-repro instead), no change to ATOM
-or FlyDSL checkouts (D22, D30).
+OTLP converter (D14), no counter-measured roofline (D27), no change to
+ATOM or FlyDSL checkouts (D22, D30).
 
 **Change per file.**
 
@@ -690,7 +748,7 @@ or FlyDSL checkouts (D22, D30).
 | T2 L1 | T1 | A3: `accept.py l1` exits 0 on the local deployment | 450 | 150 |
 | T3 L2 | T2 (A4 needs A3's baseline) | A4: `accept.py l2` exits 0 | 550 | 200 |
 | T4 mono converter | T1 | A7: `pytest tests -q -k mono` selects and passes | 90 | 70 |
-| T5 L3 | T3 (A4's handoff), T4 | A5 and A6: `accept.py l3` exits 0 on both run dirs | 550 | 200 |
+| T5 L3 | T3 (A4's handoff), T4, spike #11 (D25a) | A5 and A6: `accept.py l3` exits 0 on both run dirs | 550 | 200 |
 
 **Acceptance trace.**
 
@@ -700,7 +758,7 @@ or FlyDSL checkouts (D22, D30).
 | A2 | D34, every task's tests |
 | A3 | S1; D5-D9, D12-D16, D33; T2 |
 | A4 | S2; D17-D21, D33; T3 |
-| A5 | S3; D22-D28, D32, D33; T5 |
+| A5 | S3; D22-D28, D32, D33; T5; D25a waits on spike #11 |
 | A6 | S4; D29, D30, D33; T5 |
 | A7 | S5; D31, D34; T4 |
 | Goal 2 remote inputs, backlog #3 | S6; D8, D9 |
