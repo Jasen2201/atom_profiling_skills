@@ -31,7 +31,9 @@ def app(a):
 
 
 def start(cmd, log, env=None):
-    return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    # cwd is the run directory: rocprofv3 writes its .rocprofv3/ scratch into the working directory.
+    return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True,
+                            cwd=os.path.dirname(log.name))
 
 
 def wait(p, deadline):
