@@ -1,0 +1,151 @@
+import copy
+import gzip
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+import l1_timeline
+from atomprof import atom_root
+
+OBS = atom_root() / ".github" / "scripts" / "atomesh" / "observability"
+T0 = 1_788_854_400  # Unix seconds, as in ATOM's report-data.example.json
+STEP, N = 5, 12
+NS0 = T0 * 10**9 + 123_456_789
+INST = {"standalone": "10.0.0.1:8000", "prefill": "10.0.0.1:8010", "decode": "10.0.0.2:8020"}
+
+
+def export_report():
+    spec = importlib.util.spec_from_file_location("export_report", OBS / "export_report.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def make_report(deployment, means, spikes=None):
+    """ATOM's panel set for `deployment` with flat series; p90 is 1.2x mean.
+
+    `spikes` maps a panel id to {step index: p90 factor}.
+    """
+    er = export_report()
+    panels = er.panels_for(deployment)
+    for p in panels:
+        v = means.get(p["id"], 1.0)
+        spike = (spikes or {}).get(p["id"], {})
+        p["series"] = {"mean": [[T0 + i * STEP, v] for i in range(N)],
+                       "p90": [[T0 + i * STEP, v * 1.2 * spike.get(i, 1)] for i in range(N)]}
+        p["instances"] = ({} if p["role"] == "overall"
+                          else {INST[p["role"]]: {"series": copy.deepcopy(p["series"])}})
+    report = {"meta": {"start": T0, "end": T0 + STEP * (N - 1), "step": STEP, "window": 60},
+              "panels": panels}
+    er.validate_data(report)
+    return report
+
+
+AGG = {"api_ttft": 100.0, "standalone_queue_time": 20.0, "standalone_request_gpu_forward": 60.0,
+       "decode_itl": 10.0, "standalone_gpu_forward": 8.0, "decode_batch_size": 16.0}
+PD = {"mesh_ttft": 300.0, "prefill_ttft": 250.0, "prefill_queue_time": 30.0,
+      "prefill_request_gpu_forward": 100.0, "pd_kv_transfer": 40.0, "decode_ttft": 70.0,
+      "decode_itl": 10.0, "decode_gpu_forward": 4.0, "decode_batch_size": 32.0}
+
+
+def record(i, start_ns, phase="profiling"):
+    return {"metadata": {"benchmark_phase": phase, "request_start_ns": start_ns,
+                         "request_end_ns": start_ns + 2 * 10**9, "x_request_id": f"r{i}",
+                         "root_correlation_id": f"s{i % 2}", "turn_index": 0, "session_num": i},
+            "metrics": {"time_to_first_token": {"value": 100.0, "unit": "ms"},
+                        "full_decode_duration": {"value": 1900.0, "unit": "ms"},
+                        "input_sequence_length": {"value": 1000, "unit": "tokens"},
+                        "output_sequence_length": {"value": 200, "unit": "tokens"}}}
+
+
+RECORDS = [record(-1, NS0 - 10**10, phase="warmup")] + [
+    record(i, NS0 + i * 10**9) for i in range(4)]
+
+
+def test_timeline_on_epoch_microseconds_with_counter_tracks():
+    trace = l1_timeline.build_timeline(RECORDS, make_report("standalone", AGG))
+    events = trace["traceEvents"]
+    ts = [e["ts"] for e in events if "ts" in e]
+    assert ts and all(1e15 <= t <= 1e17 for t in ts)
+    requests = sorted(e["ts"] for e in events if e.get("cat") == "request")
+    assert requests == [pytest.approx((NS0 + i * 10**9) / 1000, abs=1) for i in range(4)]
+    counters = [e for e in events if e["ph"] == "C"]
+    itl = [e for e in counters if e["name"] == "decode_itl [all] (ms)"]
+    assert [e["ts"] for e in itl] == [(T0 + i * STEP) * 1e6 for i in range(N)]
+    assert itl[0]["args"] == {"mean": 10.0, "p90": 12.0}
+    assert any(e["name"] == f"decode_itl [{INST['standalone']}] (ms)" for e in counters)
+
+
+def test_counter_tracks_of_atom_example_skip_nulls():
+    report = json.loads((OBS / "report-data.example.json").read_text())
+    events = [e for e in l1_timeline.counter_events(report) if e["ph"] == "C"]
+    assert [e["ts"] for e in events] == [1788854400e6, 1788854405e6, 1788854410e6]
+    assert "p99" in events[1]["args"] and "p99" not in events[2]["args"]
+
+
+def test_aggregated_split_and_verdict():
+    e2e, verdict = l1_timeline.breakdown(make_report("standalone", AGG))
+    assert e2e["ttft_split_ms"] == {"routing": None, "prefill_queue": 20.0,
+                                    "prefill_forward": 60.0, "kv_transfer_wait": None,
+                                    "first_decode": None}
+    assert verdict == {"verdict": "inside", "itl_forward_share": pytest.approx(0.8),
+                       "ttft_forward_share": pytest.approx(0.6),
+                       "ttft_queue_share": pytest.approx(0.2)}
+    assert e2e["itl_vs_batch"] == [{"batch_size": 16, "steps": N, "itl_mean_ms": 10.0,
+                                    "itl_p90_ms": 12.0}]
+    rows = {(r["role"], r["instance"]): r["means_ms"] for r in e2e["per_instance"]}
+    assert rows[("standalone", INST["standalone"])]["standalone_gpu_forward"] == 8.0
+
+
+def test_pd_split_and_verdict():
+    e2e, verdict = l1_timeline.breakdown(make_report("pd", PD))
+    assert e2e["ttft_ms"] == 300.0
+    assert e2e["ttft_split_ms"] == {"routing": 50.0, "prefill_queue": 30.0,
+                                    "prefill_forward": 100.0, "kv_transfer_wait": 40.0,
+                                    "first_decode": 30.0}
+    assert verdict["verdict"] == "outside"
+    assert verdict["itl_forward_share"] == pytest.approx(0.4)
+    assert verdict["ttft_forward_share"] == pytest.approx(1 / 3)
+    assert verdict["ttft_queue_share"] == pytest.approx(0.1)
+    handoff = l1_timeline.l2_handoff(make_report("pd", PD))
+    assert (handoff["role"], handoff["instance"], handoff["baseline_forward_ms"]) == (
+        "decode", INST["decode"], 4.0)
+    assert handoff["step_regime"]["decode_batch_size"] == 32.0
+
+
+def test_anomaly_windows_merge_adjacent_steps():
+    report = make_report("standalone", AGG, spikes={"decode_itl": {5: 3, 6: 3, 9: 3}})
+    windows = [w for w in l1_timeline.anomalies(report) if w["series"] == "decode_itl.p90"]
+    assert [(w["start_us"], w["end_us"]) for w in windows] == [
+        ((T0 + 4 * STEP) * 1e6, (T0 + 6 * STEP) * 1e6),
+        ((T0 + 8 * STEP) * 1e6, (T0 + 9 * STEP) * 1e6)]
+    assert {(w["role"], w["instance"]) for w in windows} == {("standalone", INST["standalone"])}
+    assert windows[0]["regime"]["decode_batch_size"] == 16.0
+    assert l1_timeline.anomalies(make_report("standalone", AGG)) == []
+
+
+def test_cli_output_passes_the_l1_checker(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+    import accept
+
+    run = tmp_path / "run"
+    (run / "inputs").mkdir(parents=True)
+    aiperf, rd = run / "inputs" / "profile_export.jsonl", run / "inputs" / "report-data.json"
+    aiperf.write_text("".join(json.dumps(r) + "\n" for r in RECORDS))
+    rd.write_text(json.dumps(make_report("standalone", AGG, {"api_ttft": {3: 4}})))
+    assert l1_timeline.main(["--aiperf", str(aiperf), "--report", str(rd),
+                             "--out", str(run / "artifacts"), "--anomalies"]) == 0
+    out = json.loads((run / "artifacts" / "l1_breakdown.json").read_text())
+    assert out["e2e"]["throughput"]["requests"] == 4
+    assert out["e2e"]["throughput"]["output_tok_per_s"] == pytest.approx(800 / 5)
+    assert [w["series"] for w in out["anomalies"]] == ["api_ttft.p90"]
+    with gzip.open(run / out["timeline"], "rt") as f:
+        assert json.load(f)["traceEvents"]
+    block = {"layer": "l1", "inputs": ["inputs/profile_export.jsonl", "inputs/report-data.json"],
+             "clock_offsets": [{"host": "node-39", "offset_us": 0.0, "uncertainty_us": 0.0,
+                                "method": "local"}], "intrusions": [], **out}
+    (run / "findings.md").write_text(f"# L1\n\n```json\n{json.dumps(block)}\n```\n")
+    assert accept.check("l1", run) == []

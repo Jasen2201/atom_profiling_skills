@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Build the L1 serving timeline and breakdown from AIPerf and report-data.json.
+
+    l1_timeline.py --aiperf profile_export.jsonl --report report-data.json \\
+        --out <run_dir>/artifacts [--anomalies] [--phase profiling]
+
+Writes `<out>/l1_timeline.json.gz`: ATOM's AIPerf Chrome trace with every
+`ts` moved to Unix-epoch microseconds, plus one counter track per
+report-data panel and instance. Writes `<out>/l1_breakdown.json` and prints
+it: the TTFT split, ITL against decode batch size, throughput, the
+inside/outside-forward verdict, per-instance means, a suggested L2 handoff,
+and with `--anomalies` the anomaly windows. Its keys are named as in the
+L1 findings block.
+"""
+
+import argparse
+import gzip
+import importlib.util
+import json
+import statistics
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "shared"))
+from atomprof import atom_root  # noqa: E402
+
+COUNTER_PID = 2
+ANOMALY_FACTOR = 2.0
+L2_WINDOW_S = 4
+
+
+def load_converter():
+    """ATOM's aiperf_to_chrome_trace module, loaded by path as ATOM's own loader does."""
+    path = atom_root() / ".github" / "scripts" / "aiperf_to_chrome_trace.py"
+    spec = importlib.util.spec_from_file_location("aiperf_to_chrome_trace", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def bundles(panel):
+    """(instance, series) per instance of a panel, or ("all", aggregate) when it has none."""
+    scoped = [(i, b.get("series") or {}) for i, b in (panel.get("instances") or {}).items()]
+    return scoped or [("all", panel.get("series") or {})]
+
+
+def points(series, stat="mean"):
+    return [(t, v) for t, v in series.get(stat) or [] if v is not None]
+
+
+def mean(pts):
+    return statistics.fmean(v for _, v in pts) if pts else None
+
+
+def sub(a, b):
+    return None if a is None or b is None else a - b
+
+
+def ratio(a, b):
+    return None if a is None or not b else a / b
+
+
+def counter_events(report):
+    """One `ph: C` track per panel and instance; series points are [unix_s, value]."""
+    events = [{"name": "process_name", "ph": "M", "pid": COUNTER_PID, "tid": 0,
+               "args": {"name": "ATOM Prometheus (report-data.json)"}}]
+    for panel in report["panels"]:
+        unit = panel.get("unit", "")
+        tracks = [("all", panel.get("series") or {})]
+        tracks += [(i, b.get("series") or {}) for i, b in (panel.get("instances") or {}).items()]
+        for instance, series in tracks:
+            by_t = defaultdict(dict)
+            for stat, pts in series.items():
+                for t, v in points(series, stat):
+                    by_t[t][stat] = v
+            name = f"{panel['id']} [{instance}] ({unit})"
+            events += [{"name": name, "ph": "C", "pid": COUNTER_PID, "ts": t * 1e6, "args": args}
+                       for t, args in sorted(by_t.items())]
+    return events
+
+
+def build_timeline(records, report, phase="profiling"):
+    """ATOM's `build_trace` on epoch microseconds, with the report-data counter tracks."""
+    trace = load_converter().build_trace(records, phase=phase)
+    shift = trace["metadata"]["origin_ns"] / 1000
+    for event in trace["traceEvents"]:
+        if "ts" in event:
+            event["ts"] += shift
+    trace["traceEvents"] += counter_events(report)
+    return trace
+
+
+def throughput(records, phase="profiling"):
+    """Requests and tokens per second over the phase's first start to last end."""
+    metric = load_converter().metric_value
+    rows = [r for r in records if (r.get("metadata") or {}).get("benchmark_phase") == phase
+            or phase is None]
+    starts = [r["metadata"]["request_start_ns"] for r in rows if "request_start_ns" in r["metadata"]]
+    ends = [r["metadata"].get("request_end_ns", 0) for r in rows]
+    span_s = (max(ends + starts) - min(starts)) / 1e9 if starts else 0
+    if not span_s:
+        return {"requests": len(rows), "duration_s": span_s}
+    tokens = {k: sum(metric(r.get("metrics") or {}, k) or 0 for r in rows)
+              for k in ("input_sequence_length", "output_sequence_length")}
+    return {"requests": len(rows), "duration_s": span_s,
+            "requests_per_s": len(rows) / span_s,
+            "input_tok_per_s": tokens["input_sequence_length"] / span_s,
+            "output_tok_per_s": tokens["output_sequence_length"] / span_s}
+
+
+def roles(panels):
+    """(prefill role, decode role, PD?) of a report: `api_ttft` exists only when aggregated."""
+    if "api_ttft" in panels:
+        return "standalone", "standalone", False
+    return "prefill", "decode", True
+
+
+def breakdown(report):
+    """TTFT split, ITL against batch size, forward verdict and per-instance means."""
+    panels = {p["id"]: p for p in report["panels"]}
+    pre, dec, pd = roles(panels)
+
+    def m(pid):
+        return mean(points(panels[pid].get("series") or {})) if pid in panels else None
+
+    ttft = m("mesh_ttft" if pd else "api_ttft")
+    kv = m("pd_kv_transfer") if pd else None
+    split = {"routing": sub(m("mesh_ttft"), m("prefill_ttft")) if pd else None,
+             "prefill_queue": m(f"{pre}_queue_time"),
+             "prefill_forward": m(f"{pre}_request_gpu_forward"),
+             "kv_transfer_wait": kv,
+             "first_decode": sub(m("decode_ttft"), kv) if pd else None}
+    shares = {"itl_forward_share": ratio(m(f"{dec}_gpu_forward"), m("decode_itl")),
+              "ttft_forward_share": ratio(split["prefill_forward"], ttft),
+              "ttft_queue_share": ratio(split["prefill_queue"], ttft)}
+    missing = [k for k, v in shares.items() if v is None]
+    if missing:
+        raise ValueError(f"report-data lacks the panels for {', '.join(missing)} "
+                         f"(TTFT {ttft}, split {split})")
+    inside = shares["itl_forward_share"] > 0.5 and shares["ttft_forward_share"] > 0.5
+    verdict = {"verdict": "inside" if inside else "outside", **shares}
+
+    itl = panels.get("decode_itl", {}).get("series") or {}
+    batch = dict(points(panels.get("decode_batch_size", {}).get("series") or {}))
+    p90 = dict(points(itl, "p90"))
+    groups = defaultdict(list)
+    for t, v in points(itl):
+        if t in batch:
+            groups[round(batch[t])].append((t, v))
+    itl_vs_batch = [{"batch_size": b, "steps": len(g), "itl_mean_ms": mean(g),
+                     "itl_p90_ms": mean([(t, p90[t]) for t, _ in g if t in p90])}
+                    for b, g in sorted(groups.items())]
+
+    per_instance = defaultdict(dict)
+    for p in report["panels"]:
+        if p.get("unit") == "ms" and p.get("instances"):
+            for instance, series in bundles(p):
+                per_instance[(p["role"], instance)][p["id"]] = mean(points(series))
+    per_instance = [{"role": r, "instance": i, "means_ms": v}
+                    for (r, i), v in sorted(per_instance.items())]
+    return {"ttft_ms": ttft, "ttft_split_ms": split, "itl_ms": m("decode_itl"),
+            "itl_vs_batch": itl_vs_batch, "per_instance": per_instance}, verdict
+
+
+def anomalies(report):
+    """Report steps whose p90 TTFT, ITL or queue time exceeds twice the run median.
+
+    Adjacent flagged steps merge into one window; each window carries the
+    mean batch-size and context-token panels of its instance over it.
+    """
+    step = report["meta"]["step"]
+    panels = {p["id"]: p for p in report["panels"]}
+    regime_ids = ("decode_batch_size", "prefill_context_tokens", "decode_context_tokens")
+    windows = []
+    for p in report["panels"]:
+        if not (p["id"].endswith("_ttft") or p["id"] == "decode_itl"
+                or p["id"].endswith("_queue_time")):
+            continue
+        for instance, series in bundles(p):
+            pts = points(series, "p90")
+            median = statistics.median(v for _, v in pts) if pts else 0
+            flagged = [t for t, v in pts if median > 0 and v > ANOMALY_FACTOR * median]
+            runs = []
+            for t in flagged:
+                if runs and t - runs[-1][1] <= step:
+                    runs[-1][1] = t
+                else:
+                    runs.append([t, t])
+            for first, last in runs:
+                start = first - step
+                regime = {}
+                for rid in regime_ids:
+                    if rid in panels:
+                        src = dict(bundles(panels[rid])).get(instance) or panels[rid].get("series") or {}
+                        regime[rid] = mean([(t, v) for t, v in points(src) if start < t <= last])
+                windows.append({"start_us": start * 1e6, "end_us": last * 1e6, "role": p["role"],
+                                "instance": instance, "series": f"{p['id']}.p90",
+                                "median": median, "peak": max(v for t, v in pts if first <= t <= last),
+                                "regime": regime})
+    return sorted(windows, key=lambda w: w["start_us"])
+
+
+def l2_handoff(report):
+    """The decode role's instance with the longest mean forward step, as an L2 target."""
+    panels = {p["id"]: p for p in report["panels"]}
+    _, dec, _ = roles(panels)
+    fwd = panels[f"{dec}_gpu_forward"]
+    means = [(mean(points(s)), i) for i, s in bundles(fwd)]
+    baseline, instance = max((v, i) for v, i in means if v is not None)
+    regime = {"kind": "decode"}
+    for rid in ("decode_batch_size", "decode_context_tokens"):
+        if rid in panels:
+            src = dict(bundles(panels[rid])).get(instance) or panels[rid].get("series") or {}
+            vals = [v for _, v in points(src)]
+            regime[rid] = statistics.median(vals) if vals else None
+    return {"role": dec, "instance": instance, "suggested_window_s": L2_WINDOW_S,
+            "step_regime": regime, "baseline_forward_ms": baseline}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--aiperf", type=Path, required=True, help="AIPerf profile_export.jsonl")
+    ap.add_argument("--report", type=Path, required=True, help="ATOM report-data.json")
+    ap.add_argument("--out", type=Path, required=True, help="<run_dir>/artifacts")
+    ap.add_argument("--phase", default="profiling", help="AIPerf benchmark phase; 'all' for every phase")
+    ap.add_argument("--anomalies", action="store_true", help="add anomaly windows")
+    args = ap.parse_args(argv)
+    phase = None if args.phase == "all" else args.phase
+
+    records = load_converter().load_records(args.aiperf)
+    report = json.loads(args.report.read_text())
+    args.out.mkdir(parents=True, exist_ok=True)
+    timeline = args.out / "l1_timeline.json.gz"
+    with gzip.open(timeline, "wt") as f:
+        json.dump(build_timeline(records, report, phase), f, separators=(",", ":"))
+
+    e2e, verdict = breakdown(report)
+    e2e["throughput"] = throughput(records, phase)
+    rel = f"{args.out.name}/{timeline.name}"
+    out = {"timeline": rel, "e2e": e2e, "forward_verdict": verdict,
+           "l2_handoff": l2_handoff(report),
+           "viewers": [{"path": rel, "open_with": "Perfetto UI (https://ui.perfetto.dev)"}]}
+    if args.anomalies:
+        out["anomalies"] = anomalies(report)
+    text = json.dumps(out, indent=2)
+    (args.out / "l1_breakdown.json").write_text(text + "\n")
+    print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
