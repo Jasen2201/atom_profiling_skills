@@ -9,11 +9,13 @@ Writes `<out>/l1_timeline.json.gz`: ATOM's AIPerf Chrome trace with every
 report-data panel and instance. Writes `<out>/l1_breakdown.json` and prints
 it: the TTFT split, ITL against decode batch size, throughput, the
 inside/outside-forward verdict, per-instance means, a suggested L2 handoff,
-and with `--anomalies` the anomaly windows. Its keys are named as in the
+and with `--anomalies` the anomaly windows. Means and the handoff cover only
+the report points whose rate window lies inside the AIPerf phase. Its keys are named as in the
 L1 findings block.
 """
 
 import argparse
+import functools
 import gzip
 import importlib.util
 import json
@@ -30,6 +32,7 @@ ANOMALY_FACTOR = 2.0
 L2_WINDOW_S = 4
 
 
+@functools.cache
 def load_converter():
     """ATOM's aiperf_to_chrome_trace module, loaded by path as ATOM's own loader does."""
     path = atom_root() / ".github" / "scripts" / "aiperf_to_chrome_trace.py"
@@ -46,8 +49,10 @@ def bundles(panel):
     return scoped or [("all", panel.get("series") or {})]
 
 
-def points(series, stat="mean"):
-    return [(t, v) for t, v in series.get(stat) or [] if v is not None]
+def points(series, stat="mean", span=None):
+    """Non-null (t, v) of a statistic, only those with t inside `span` (lo, hi) when given."""
+    return [(t, v) for t, v in series.get(stat) or []
+            if v is not None and (span is None or span[0] <= t <= span[1])]
 
 
 def mean(pts):
@@ -92,15 +97,41 @@ def build_timeline(records, report, phase="profiling"):
     return trace
 
 
+def phase_rows(records, phase="profiling"):
+    return [r for r in records if isinstance(r.get("metadata"), dict)
+            and phase in (None, r["metadata"].get("benchmark_phase"))]
+
+
+def phase_span(rows):
+    """(first start, last end) of the records in Unix seconds, or None without a start."""
+    starts = [r["metadata"]["request_start_ns"] for r in rows if "request_start_ns" in r["metadata"]]
+    ends = [r["metadata"].get("request_end_ns", 0) for r in rows]
+    return (min(starts) / 1e9, max(ends + starts) / 1e9) if starts else None
+
+
+def means_window(report, records, phase="profiling"):
+    """The report points the run means average: (lo, hi) in Unix seconds, or None.
+
+    Each point summarizes the preceding `meta.window` seconds, so lo is the
+    phase's first start plus that window and hi its last end: no point mixes
+    warmup or the ramp before the phase. A phase shorter than the window has
+    no such point; lo is then the phase start.
+    """
+    span = phase_span(phase_rows(records, phase))
+    if span is None:
+        return None
+    start, end = span
+    lo = start + report["meta"].get("window", 0)
+    return (lo if lo <= end else start, end)
+
+
 def throughput(records, phase="profiling"):
     """Requests and tokens per second over the phase's first start to last end."""
     metric = load_converter().metric_value
-    rows = [r for r in records if isinstance(r.get("metadata"), dict)
-            and phase in (None, r["metadata"].get("benchmark_phase"))]
+    rows = phase_rows(records, phase)
     errors = sum(1 for r in rows if r.get("error"))
-    starts = [r["metadata"]["request_start_ns"] for r in rows if "request_start_ns" in r["metadata"]]
-    ends = [r["metadata"].get("request_end_ns", 0) for r in rows]
-    span_s = (max(ends + starts) - min(starts)) / 1e9 if starts else 0
+    span = phase_span(rows)
+    span_s = span[1] - span[0] if span else 0
     if not span_s:
         return {"requests": len(rows), "errors": errors, "duration_s": span_s}
     tokens = {k: sum(metric(r.get("metrics") or {}, k) or 0 for r in rows)
@@ -118,13 +149,17 @@ def roles(panels):
     return "prefill", "decode", True
 
 
-def breakdown(report):
-    """TTFT split, ITL against batch size, forward verdict and per-instance means."""
+def breakdown(report, span=None):
+    """TTFT split, ITL against batch size, forward verdict and per-instance means.
+
+    Means average the report points inside `span` (`means_window`); ITL
+    against batch size groups every point by its batch size.
+    """
     panels = {p["id"]: p for p in report["panels"]}
     pre, dec, pd = roles(panels)
 
     def m(pid):
-        return mean(points(panels[pid].get("series") or {})) if pid in panels else None
+        return mean(points(panels[pid].get("series") or {}, span=span)) if pid in panels else None
 
     ttft = m("mesh_ttft" if pd else "api_ttft")
     kv = m("pd_kv_transfer") if pd else None
@@ -138,8 +173,8 @@ def breakdown(report):
               "ttft_queue_share": ratio(split["prefill_queue"], ttft)}
     missing = [k for k, v in shares.items() if v is None]
     if missing:
-        raise ValueError(f"report-data lacks the panels for {', '.join(missing)} "
-                         f"(TTFT {ttft}, split {split})")
+        raise ValueError(f"report-data lacks the panels or points for {', '.join(missing)} "
+                         f"(TTFT {ttft}, split {split}, points within {span})")
     inside = shares["itl_forward_share"] > 0.5 and shares["ttft_forward_share"] > 0.5
     verdict = {"verdict": "inside" if inside else "outside", **shares}
 
@@ -158,7 +193,7 @@ def breakdown(report):
     for p in report["panels"]:
         if p.get("unit") == "ms" and p.get("instances"):
             for instance, series in bundles(p):
-                per_instance[(p["role"], instance)][p["id"]] = mean(points(series))
+                per_instance[(p["role"], instance)][p["id"]] = mean(points(series, span=span))
     per_instance = [{"role": r, "instance": i, "means_ms": v}
                     for (r, i), v in sorted(per_instance.items())]
     return {"ttft_ms": ttft, "ttft_split_ms": split, "itl_ms": m("decode_itl"),
@@ -203,18 +238,21 @@ def anomalies(report):
     return sorted(windows, key=lambda w: w["start_us"])
 
 
-def l2_handoff(report):
-    """The decode role's instance with the longest mean forward step, as an L2 target."""
+def l2_handoff(report, span=None):
+    """The decode role's instance with the longest mean forward step, as an L2 target.
+
+    Means and medians cover the report points inside `span` (`means_window`).
+    """
     panels = {p["id"]: p for p in report["panels"]}
     _, dec, _ = roles(panels)
     fwd = panels[f"{dec}_gpu_forward"]
-    means = [(mean(points(s)), i) for i, s in bundles(fwd)]
+    means = [(mean(points(s, span=span)), i) for i, s in bundles(fwd)]
     baseline, instance = max((v, i) for v, i in means if v is not None)
     regime = {"kind": "decode"}
     for rid in ("decode_batch_size", "decode_context_tokens"):
         if rid in panels:
             src = dict(bundles(panels[rid])).get(instance) or panels[rid].get("series") or {}
-            vals = [v for _, v in points(src)]
+            vals = [v for _, v in points(src, span=span)]
             regime[rid] = statistics.median(vals) if vals else None
     return {"role": dec, "instance": instance, "suggested_window_s": L2_WINDOW_S,
             "step_regime": regime, "baseline_forward_ms": baseline}
@@ -237,11 +275,13 @@ def main(argv=None):
     with gzip.open(timeline, "wt") as f:
         json.dump(build_timeline(records, report, phase), f, separators=(",", ":"))
 
-    e2e, verdict = breakdown(report)
+    span = means_window(report, records, phase)
+    e2e, verdict = breakdown(report, span)
+    e2e["means_window_s"] = span and list(span)
     e2e["throughput"] = throughput(records, phase)
     rel = f"{args.out.name}/{timeline.name}"
     out = {"timeline": rel, "e2e": e2e, "forward_verdict": verdict,
-           "l2_handoff": l2_handoff(report),
+           "l2_handoff": l2_handoff(report, span),
            "viewers": [{"path": rel, "open_with": "Perfetto UI (https://ui.perfetto.dev)"}]}
     if args.anomalies:
         out["anomalies"] = anomalies(report)

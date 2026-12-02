@@ -79,9 +79,14 @@ Read the section of a format before reading a file in it.
 5. **Read the breakdown.** In `l1_breakdown.json`:
    - `e2e.ttft_split_ms`: routing (mesh TTFT minus prefill TTFT), prefill
      queue, prefill forward, KV-transfer wait, first decode (decode TTFT
-     minus the KV wait); null where the topology has none. Run means of
-     the report's 5 s points, each a mean over the report's rate window.
-   - `e2e.itl_vs_batch`: ITL mean and p90 per rounded decode batch size;
+     minus the KV wait); null where the topology has none. Means of the
+     report's 5 s points in `e2e.means_window_s`: from the AIPerf phase's
+     first request plus the report's rate window to its last response, so
+     no point's rate window reaches into warmup or the time before the
+     phase. When the phase is shorter than the rate window the start is the
+     phase's first request and the means include earlier traffic; say so.
+   - `e2e.itl_vs_batch`: ITL mean and p90 per rounded decode batch size,
+     over every report point;
      `e2e.per_instance`: each instance's millisecond panels, to compare
      instances of one role.
    - `forward_verdict`: `itl_forward_share` (GPU forward step over ITL),
@@ -98,8 +103,9 @@ Read the section of a format before reading a file in it.
      window you can explain as load-pattern rather than server behaviour.
    - `l2_handoff`: the decode role's instance with the longest mean
      forward step, a 4 s window, its median batch size and context, and
-     its mean forward step as `baseline_forward_ms`. Change the instance
-     or regime when the findings point elsewhere, and say why.
+     its mean forward step as `baseline_forward_ms`, all over
+     `e2e.means_window_s`. Change the instance or regime when the
+     findings point elsewhere, and say why.
    When the user gave OTLP spans, read them by `<recipes>` and use their
    `prefill_waiting`, `prefill_forward` and `decode_forward` durations to
    confirm or correct the split; spans stay out of the timeline.

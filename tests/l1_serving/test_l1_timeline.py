@@ -149,3 +149,25 @@ def test_cli_output_passes_the_l1_checker(tmp_path):
                                 "method": "local"}], "intrusions": [], **out}
     (run / "findings.md").write_text(f"# L1\n\n```json\n{json.dumps(block)}\n```\n")
     assert accept.check("l1", run) == []
+
+
+def test_means_and_handoff_skip_points_before_the_phase(tmp_path):
+    report = make_report("standalone", AGG)
+    report["meta"]["window"] = 2 * STEP
+    for p in report["panels"]:  # warmup and ramp: the first four points read 3x
+        for series in [p["series"]] + [b["series"] for b in p["instances"].values()]:
+            for pt in series["mean"][:4]:
+                pt[1] *= 3
+    records = [record(-1, T0 * 10**9, phase="warmup")] + [
+        record(i, (T0 + 10 + 10 * i) * 10**9) for i in range(5)]
+    aiperf, rd = tmp_path / "profile_export.jsonl", tmp_path / "report-data.json"
+    aiperf.write_text("".join(json.dumps(r) + "\n" for r in records))
+    rd.write_text(json.dumps(report))
+    l1_timeline.main(["--aiperf", str(aiperf), "--report", str(rd), "--out", str(tmp_path / "a")])
+    out = json.loads((tmp_path / "a" / "l1_breakdown.json").read_text())
+    assert out["e2e"]["means_window_s"] == [T0 + 20, T0 + 52]
+    assert out["e2e"]["ttft_ms"] == 100.0
+    assert out["e2e"]["ttft_split_ms"]["prefill_forward"] == 60.0
+    assert out["forward_verdict"]["ttft_forward_share"] == pytest.approx(0.6)
+    assert out["l2_handoff"]["baseline_forward_ms"] == 8.0
+    assert out["l2_handoff"]["step_regime"]["decode_batch_size"] == 16.0
