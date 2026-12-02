@@ -776,8 +776,8 @@ tid = CTA; ticks to microseconds at 100 MHz; each file anchored at its own
 minimum stamp plus the file's mtime in epoch microseconds. Basis: code:
 `atom/mono/runtime/timeline.py` documents the `<prefix>_r<rank>_s<S>_<i>.pt`
 name, the tensor layout, `s_memrealtime` at 100 MHz and unreached points
-left 0; point meanings are comments in each kernel (Kimi-K3: the comment
-above `TL_POINTS` in `atom/models/kimi_k3/mono/kernels/layer.py`), so names
+left 0; point meanings are comments in each kernel (Kimi-K3: the comments
+around `TL_POINTS` in `atom/models/kimi_k3/mono/kernels/layer.py`), so names
 are an argument. A cross-rank wait shows as the duration of the phase that
 waits, inside each CTA, with no assumption about clocks across devices.
 Rejected: one anchor shared by all ranks, which assumes `s_memrealtime` is
