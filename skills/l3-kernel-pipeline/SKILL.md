@@ -47,7 +47,9 @@ test case or shape that matches the handoff's `shapes`.
 Use it when the user asks for a repro outside ATOM, or for a FlyDSL kernel's
 phases. Run on one GPU that `rocm-smi` shows idle (`HIP_VISIBLE_DEVICES=<g>`).
 
-1. Route the kernel. Without a FlyDSL row, run its repro entry under
+1. Route the kernel. Without a FlyDSL row, run its repro entry with the
+   `PYTHONPATH` from the handoff's `server_env`, so it imports the aiter and
+   FlyDSL the server did (ask the user for it without a handoff), under
    `rocprofv3 --kernel-trace --stats -d <run_dir>/artifacts/rocprof -o repro
    --output-format csv -- <repro>`, check name and grid, and skip to step 6;
    `run.perturbation` is null there.
