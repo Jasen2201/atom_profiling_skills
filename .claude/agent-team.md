@@ -1,8 +1,7 @@
 ---
 repo: jgong5/atom_profiling_skills
 integration_branch: main
-# Trivially green until the first scaffold task replaces it with the test suite.
-gate_task: true
+gate_task: python3 -m pytest tests -q
 design_entry: docs/README.md
 remote: origin
 ---

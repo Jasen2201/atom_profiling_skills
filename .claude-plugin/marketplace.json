@@ -1,0 +1,32 @@
+{
+  "name": "atom-profiling-skills",
+  "owner": {
+    "name": "jgong5",
+    "url": "https://github.com/jgong5"
+  },
+  "description": "Layered performance profiling skills for ATOM on ROCm.",
+  "plugins": [
+    {
+      "name": "atom-profiling",
+      "source": "./",
+      "version": "0.1.0",
+      "description": "Profile an ATOM deployment on AMD GPUs layer by layer: where serving time goes (L1), what one forward step does across ranks (L2), and why one kernel is slow (L3). Each layer reads native tool outputs and hands the next layer a JSON block in its findings.",
+      "category": "engineering",
+      "keywords": [
+        "atom",
+        "rocm",
+        "amd",
+        "gpu",
+        "profiling",
+        "performance",
+        "llm-serving",
+        "rocprofv3"
+      ],
+      "skills": [
+        "./skills/l1-serving",
+        "./skills/l2-forward-step",
+        "./skills/l3-kernel-pipeline"
+      ]
+    }
+  ]
+}
