@@ -12,8 +12,8 @@ gathering.
 - `start`, `stop`: each request's `sent_ns` and `answered_ns` (Unix
   nanoseconds), HTTP `status` and JSON `body`. The stop body's `traces`
   holds one `{trace_dir, elapsed}` per engine core (DP times PP of them,
-  or DP times TP under `--enable-dp-attention`), each naming that core's rank 0 directory only; `elapsed` is rank 0's
-  export time in seconds.
+  or DP times TP under `--enable-dp-attention`), each naming that core's
+  rank 0 directory only; `elapsed` is rank 0's export time in seconds.
 - `server_pid`, `tp`, `dp`, `pp`, `dcp`: from the server's command line;
   `rank_dirs`: the rank directories waited on.
 - `capture`: the findings block's `capture`, with `inflation` and
