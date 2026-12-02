@@ -72,28 +72,33 @@ def stop(procs):
             os.killpg(p.pid, signal.SIGKILL)
 
 
+def launch(a, run_dir, extra, procs):
+    """Start prefill, decode and the router on :18100, appending each to procs."""
+    gpus = a.gpus.split(",")
+    for i, (role, (kv, port, eng, hs, master, base)) in enumerate(ROLES.items()):
+        env = dict(os.environ, PYTHONPATH=PYPATH, ATOM_USE_TRITON_MOE="1", ATOM_ENABLE_METRICS_DEVICE_TIMER="1",
+                   ATOM_HOST_IP="127.0.0.1", HIP_VISIBLE_DEVICES=",".join(gpus[2 * i:2 * i + 2]),
+                   ATOM_DP_MASTER_PORT=str(master), ATOM_DP_BASE_PORT=str(base), **dict(e.split("=", 1) for e in a.env))
+        kvc = json.dumps({"kv_role": kv, "kv_connector": "mooncake", "protocol": "tcp", "handshake_port": hs})
+        procs.append(start([sys.executable, "-m", "atom.entrypoints.openai_server", "--model", MODEL, "-tp", "2",
+                            "--host", "127.0.0.1", "--server-port", str(port), "--port", str(eng),
+                            "--kv-transfer-config", kvc, *extra], run_dir / f"{role}.log", env))
+    for _, port, *_ in ROLES.values():
+        wait(lambda: urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5).status == 200,
+             f"server :{port}", 1200, procs)
+    procs.append(start([ATOMESH, "launch", "--host", "127.0.0.1", "--port", "18100", "--pd-disaggregation",
+                        "--prefill", "http://127.0.0.1:18110", "--decode", "http://127.0.0.1:18120",
+                        "--policy", "random", "--backend", "atom", "--prometheus-port", "29010",
+                        "--disable-health-check", "--disable-circuit-breaker"], run_dir / "router.log"))
+    for port in (18100, 29010):
+        wait(lambda: socket.create_connection(("127.0.0.1", port), 2).close() is None, f"router :{port}", 120, procs)
+
+
 def run_once(a, run_dir, extra):
     run_dir.mkdir(parents=True)
-    gpus = a.gpus.split(",")
     procs = []
     try:
-        for i, (role, (kv, port, eng, hs, master, base)) in enumerate(ROLES.items()):
-            env = dict(os.environ, PYTHONPATH=PYPATH, ATOM_USE_TRITON_MOE="1", ATOM_ENABLE_METRICS_DEVICE_TIMER="1",
-                       ATOM_HOST_IP="127.0.0.1", HIP_VISIBLE_DEVICES=",".join(gpus[2 * i:2 * i + 2]),
-                       ATOM_DP_MASTER_PORT=str(master), ATOM_DP_BASE_PORT=str(base), **dict(e.split("=", 1) for e in a.env))
-            kvc = json.dumps({"kv_role": kv, "kv_connector": "mooncake", "protocol": "tcp", "handshake_port": hs})
-            procs.append(start([sys.executable, "-m", "atom.entrypoints.openai_server", "--model", MODEL, "-tp", "2",
-                                "--host", "127.0.0.1", "--server-port", str(port), "--port", str(eng),
-                                "--kv-transfer-config", kvc, *extra], run_dir / f"{role}.log", env))
-        for _, port, *_ in ROLES.values():
-            wait(lambda: urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5).status == 200,
-                 f"server :{port}", 1200, procs)
-        procs.append(start([ATOMESH, "launch", "--host", "127.0.0.1", "--port", "18100", "--pd-disaggregation",
-                            "--prefill", "http://127.0.0.1:18110", "--decode", "http://127.0.0.1:18120",
-                            "--policy", "random", "--backend", "atom", "--prometheus-port", "29010",
-                            "--disable-health-check", "--disable-circuit-breaker"], run_dir / "router.log"))
-        for port in (18100, 29010):
-            wait(lambda: socket.create_connection(("127.0.0.1", port), 2).close() is None, f"router :{port}", 120, procs)
+        launch(a, run_dir, extra, procs)
         with open(run_dir / "bench.log", "w") as log:
             subprocess.run([sys.executable, COLLECT, "--output", str(run_dir / "metrics"), "--model", MODEL,
                             "--prefill", "127.0.0.1:18110", "--decode", "127.0.0.1:18120", "--mesh", "127.0.0.1:29010",
