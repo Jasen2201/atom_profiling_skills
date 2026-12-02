@@ -21,3 +21,7 @@ Source: requirement Goal 5.
 ## Ask before touching shared state
 Opening a profiler window on a shared service, downloading a binary or installing a package happens only after the user agrees, unless the task already authorises it; every intrusion is recorded in findings with the interval it disturbed.
 Source: requirement Goals 3-4.
+
+## Upstream defects are measured, not blocking
+Defects in ATOM or its dependencies (Mooncake, aiter, rocprofv3) do not block this project's work: the skills measure and report them, a run's findings count them, and each gets an upstream issue labeled `agent-team/backlog` for the owner to raise. A profiling skill's job is to show what the deployment does, failures included, and this project cannot fix upstream code. Precedents: #12, #48, #49.
+Source: [owner Ruling on #46](https://github.com/jgong5/atom_profiling_skills/issues/46#issuecomment-7360367240).
