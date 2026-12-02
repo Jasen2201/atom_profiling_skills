@@ -13,6 +13,7 @@ from pathlib import Path
 
 MODEL = "/data/gpt-oss-120b"
 ATOMESH = "/workspace/.cache/atom-profiling/atomesh/src-b7b5ec3f2/atom/mesh/target/release/atomesh"
+PROMETHEUS = "/workspace/.cache/atom-profiling/prometheus/3.5.0/prometheus"  # else the collector downloads it per run
 COLLECT = "/workspace/ATOM/.github/scripts/atomesh/observability/collect_metrics.py"
 PYPATH = "/workspace/aiter:/workspace/dsl_study/FlyDSL/build-fly/python_packages:/workspace/.cache/atom-profiling/pydeps/jsonschema-4.26.0"
 # role: (kv_role, http port, engine port, handshake port, DP master port, DP base port)
@@ -86,25 +87,28 @@ def run_once(a, run_dir, extra):
         with open(run_dir / "bench.log", "w") as log:
             subprocess.run([sys.executable, COLLECT, "--output", str(run_dir / "metrics"), "--model", MODEL,
                             "--prefill", "127.0.0.1:18110", "--decode", "127.0.0.1:18120", "--mesh", "127.0.0.1:29010",
-                            "--", *A3, "--output-artifact-dir", str(run_dir / "aiperf")], stdout=log, stderr=subprocess.STDOUT)
+                            "--", *A3, "--output-artifact-dir", str(run_dir / "aiperf")], stdout=log, stderr=subprocess.STDOUT,
+                           env=dict(os.environ, ATOMESH_PROMETHEUS_BIN=PROMETHEUS))
     finally:
         stop(procs)
     ai = json.loads((run_dir / "aiperf/profile_export_aiperf.json").read_text())
     panels = {p["id"]: p for p in json.loads((run_dir / "metrics/report-data.json").read_text())["panels"]}
     pts = lambda pid: sum(v is not None for _, v in panels.get(pid, {}).get("series", {}).get("mean") or [])
+    # AIPerf cancels requests still in flight 30 s after the duration ends and counts them in neither figure.
+    cancelled = re.search(r"Phase profiling complete \| completed=\d+, cancelled=(\d+)", (run_dir / "bench.log").read_text())
     return {"requests": ai["request_count"]["avg"], "errors": ai.get("error_request_count", {}).get("avg", 0),
-            "ttft_ms": ai["time_to_first_token"]["avg"],
+            "cancelled": int(cancelled[1]), "ttft_ms": ai["time_to_first_token"]["avg"],
             "chunk_errors": len(re.findall(r"RDMA chunk (error|FAILED)", (run_dir / "prefill.log").read_text())),
             "mesh_ttft_points": pts("mesh_ttft"), "pd_kv_transfer_points": pts("pd_kv_transfer")}
 
 
 def table(out):
     rows = [json.loads(l) for l in (Path(out) / "results.jsonl").read_text().splitlines()]
-    print("| variant | runs | 0-error runs | requests | errors | mean TTFT ms | chunk errors |\n|---|---|---|---|---|---|---|")
+    print("| variant | runs | runs with 0 errors and 0 cancelled | requests | errors | cancelled | mean TTFT ms | chunk errors |\n|---|---|---|---|---|---|---|---|")
     for name in dict.fromkeys(r["variant"] for r in rows):
         rs = [r for r in rows if r["variant"] == name]
         med = lambda k: statistics.median(r[k] for r in rs)
-        print(f"| {name} | {len(rs)} | {sum(r['errors'] == 0 for r in rs)} | {med('requests'):g} | {med('errors'):g} "
+        print(f"| {name} | {len(rs)} | {sum(r['errors'] + r['cancelled'] == 0 for r in rs)} | {med('requests'):g} | {med('errors'):g} | {med('cancelled'):g} "
               f"| {med('ttft_ms'):.0f} | {med('chunk_errors'):g} |")
 
 
