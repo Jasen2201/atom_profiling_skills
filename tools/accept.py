@@ -10,6 +10,7 @@ not exist is one line, however many keys name it.
 
 import gzip
 import json
+import os
 import re
 import sys
 from collections import Counter
@@ -102,11 +103,11 @@ def check_l2(run, b):
 
     if not b["ranks"]:
         run.fail("ranks: empty")
-    inputs = (run.dir / "inputs").resolve()
+    inputs = Path(os.path.abspath(run.dir / "inputs"))
     by_dir, gone = {}, set()
     for i, r in enumerate(b["ranks"]):
         where = f"ranks[{i}].trace"
-        path = (run.dir / r["trace"]).resolve()
+        path = Path(os.path.abspath(run.dir / r["trace"]))
         if (inputs not in path.parents or not RANK_DIR.fullmatch(path.parent.name)
                 or not fnmatch(path.name, TRACE)):
             run.fail(f"{where}: {r['trace']} is not a {TRACE} in a rank directory under inputs/")
@@ -116,7 +117,7 @@ def check_l2(run, b):
             gone.add(path.parent)
     found = {d for d in inputs.rglob("*") if d.is_dir() and RANK_DIR.fullmatch(d.name)}
     for d in sorted(found | set(by_dir)):
-        rel = d.relative_to(run.dir.resolve())
+        rel = d.relative_to(os.path.abspath(run.dir))
         if d not in by_dir:
             run.fail(f"{rel}: rank directory has no ranks entry")
         elif len(by_dir[d]) > 1:

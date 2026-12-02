@@ -75,12 +75,16 @@ L3_STANDALONE["run"].update(venue="standalone", command="python3 tests/kernels/t
                             consistency=None)
 L3_STANDALONE.update(pipeline={"ktrace": [KTRACE]}, viewers=viewer(KTRACE))
 
-# case: (layer, block, files, the named artifact the deletion test removes)
+# case: (layer, block, files, (the named artifact the deletion test removes, the keys naming it))
 CASES = {
-    "l1": ("l1", L1, {L1["timeline"]: {"traceEvents": EVENTS}}, L1["timeline"]),
-    "l2": ("l2", L2, {TRACE.format(0): {}, TRACE.format(1): {}}, TRACE.format(1)),
-    "l3_in_situ": ("l3", L3, {STATS: "Instruction,Stall\ns_waitcnt,90\n"}, STATS),
-    "l3_standalone": ("l3", L3_STANDALONE, {KTRACE: b"trace"}, KTRACE),
+    "l1": ("l1", L1, {L1["timeline"]: {"traceEvents": EVENTS}},
+           (L1["timeline"], "timeline, viewers[0].path")),
+    "l2": ("l2", L2, {TRACE.format(0): {}, TRACE.format(1): {}},
+           (TRACE.format(1), "ranks[1].trace")),
+    "l3_in_situ": ("l3", L3, {STATS: "Instruction,Stall\ns_waitcnt,90\n"},
+                   (STATS, "pipeline.att.stats_csv, viewers[0].path")),
+    "l3_standalone": ("l3", L3_STANDALONE, {KTRACE: b"trace"},
+                      (KTRACE, "pipeline.ktrace[0], viewers[0].path")),
 }
 
 
@@ -122,10 +126,9 @@ def test_good_run_passes(tmp_path, case):
 @pytest.mark.parametrize("case", CASES)
 def test_deleting_the_named_artifact_fails_with_one_line_naming_it(tmp_path, case):
     layer, run, _ = make(tmp_path, case)
-    gone = CASES[case][3]
+    gone, keys = CASES[case][3]
     (run / gone).unlink()
-    code, lines = accept(layer, run)
-    assert code == 1 and len(lines) == 1 and lines[0].startswith(f"{gone}: missing"), lines
+    assert accept(layer, run) == (1, [f"{gone}: missing (named by {keys})"])
 
 
 @pytest.mark.parametrize("case", ["l1", "l2", "l3_in_situ"])
@@ -138,6 +141,11 @@ def test_each_required_key_is_checked(tmp_path, case):
 
 def rewrite(rel, content):
     return lambda run, b: write(run / rel, content)
+
+
+def duplicate_rank_0(run, b):
+    b["ranks"].append(b["ranks"][0])
+    b["rank_steps"].append(b["rank_steps"][0])
 
 
 def move_rank_1(run, b):
@@ -163,9 +171,12 @@ BROKEN = [
     ("l2", rewrite(TRACE.format(2), {}), "inputs/inst/rank_2: rank directory has no ranks entry"),
     ("l2", rewrite(TRACE.format(0).replace("_123", "_456"), {}), "rank_0: 2 *_ts_*"),
     ("l2", move_rank_1, "ranks[1].trace"),
+    ("l2", duplicate_rank_0, "inputs/inst/rank_0: 2 ranks entries, expected one"),
     ("l2", lambda run, b: b["l3_handoff"].update(server_env={"HF_TOKEN": "hf_x"}),
      "l3_handoff.server_env: not <redacted>: HF_TOKEN"),
     ("l2", lambda run, b: b["l3_handoff"].update(grid=[]), "l3_handoff.grid"),
+    ("l2", lambda run, b: b["l3_handoff"].update(block=[256, 0, 1]),
+     "l3_handoff.block: [256, 0, 1], expected positive integers"),
     ("l2", lambda run, b: b["l3_handoff"].update(shapes=None), "l3_handoff.shapes: empty"),
     ("l3_in_situ", lambda run, b: b["pipeline"]["att"].update(hotspots=[]),
      "pipeline.att.hotspots"),
@@ -186,6 +197,15 @@ def test_broken_run_fails_with_one_line(tmp_path, case, edit, expected):
     write_findings(run, block)
     code, lines = accept(layer, run)
     assert code == 1 and len(lines) == 1 and expected in lines[0], lines
+
+
+def test_symlinked_inputs_fails_with_one_line(tmp_path):
+    layer, run, block = make(tmp_path, "l2")
+    (run / "inputs").rename(tmp_path / "inputs")
+    (run / "inputs").symlink_to(tmp_path / "inputs")
+    assert accept(layer, run) == (0, [])
+    write(run / TRACE.format(2), {})
+    assert accept(layer, run) == (1, ["inputs/inst/rank_2: rank directory has no ranks entry"])
 
 
 def test_missing_findings_or_wrong_layer_fails(tmp_path):
