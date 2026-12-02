@@ -67,7 +67,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-  H[L2 handoff: kernel, grid, shapes, TP, step label, server env] --> MA[l3_one_step.py maps the step label to token-id prompts summing to its tok, and the output length]
+  H[L2 handoff: kernel, grid, shapes, TP, step label, server env] --> MA[l3_one_step.py maps the step label to token-id prompts, summing to its tok for a prefill, and the output length]
   MA --> D{ATT decoder present?}
   D -->|no| ASK[ask, then download 0.1.6 into /workspace/.cache] --> GP
   D -->|yes| GP{TP idle GPUs in rocm-smi?}
