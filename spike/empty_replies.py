@@ -32,6 +32,7 @@ def main():
     ap.add_argument("--gpus", required=True), ap.add_argument("--inputs", required=True), ap.add_argument("--out", required=True)
     ap.add_argument("--reps", type=int, default=100), ap.add_argument("--sessions", help="comma-separated; default all")
     ap.add_argument("--pd", action="store_true"), ap.add_argument("--env", action="append", default=[])
+    ap.add_argument("--concurrency", type=int, default=32)
     # A reply that stops with no text stops within its first few tokens; longer replies are cut, not counted.
     ap.add_argument("--max-tokens", type=int, default=8)
     a, extra = ap.parse_known_args()
@@ -59,7 +60,7 @@ def main():
                                out / "server.log", env))
             wait(lambda: urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=5).status == 200,
                  f"server :{PORT}", 1200, procs)
-        with ThreadPoolExecutor(32) as pool:
+        with ThreadPoolExecutor(a.concurrency) as pool:
             replies = list(pool.map(lambda sp: {"session": sp[0], **ask(port, sp[1])}, payloads))
     finally:
         stop(procs)
