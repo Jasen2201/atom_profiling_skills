@@ -132,6 +132,8 @@ def test_a_trace_older_than_the_start_request_is_never_taken(server):
     (["-tp", "2", "-dp", "2"], ["dp0_tp0", "dp0_tp1", "dp1_tp0", "dp1_tp1"]),
     (["--tensor-parallel-size", "2", "--pipeline_parallel_size", "2"],
      ["pp0_rank_0", "pp0_rank_1", "pp1_rank_0", "pp1_rank_1"]),
+    (["-tp", "4", "--enable-dp-attention"], ["dp0_tp0", "dp1_tp0", "dp2_tp0", "dp3_tp0"]),
+    (["-tp", "2", "-dp", "2", "--enable-dp-attention"], [f"dp{d}_tp0" for d in range(4)]),
 ])
 def test_rank_dirs_from_the_server_command_line(flags, names):
     cmdline = ["python3", "-m", "atom.entrypoints.openai.api_server", "--model", "/data/m",

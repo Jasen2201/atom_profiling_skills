@@ -14,7 +14,8 @@ The server is the process listening on the URL's port (or `--pid`). Its
 `/proc/<pid>/cmdline` is parsed with ATOM's `EngineArgs.add_cli_args`, as
 `api_server.py` builds its parser, for TP, DP and PP; those give the rank
 directories `ModelRunner.__init__` creates under the profiler root (the
-parent of a returned `trace_dir`). The script then waits, up to the
+parent of a returned `trace_dir`); under `--enable-dp-attention` each TP
+rank is its own DP rank, with TP 1. The script then waits, up to the
 server's `ATOM_PROFILER_TIMEOUT` (300 s by default), until each rank
 directory holds a `*_ts_*.pt.trace.json.gz` written after the start
 request with no `.json` of the same stem beside it (ATOM gzips the
@@ -75,6 +76,8 @@ def rank_dirs(args):
     """The per-rank profiler directory names `ModelRunner.__init__` builds."""
     tp, pp = args.tensor_parallel_size, args.pipeline_parallel_size
     dp, dp_local = args.data_parallel_size, args.data_parallel_size_local or args.data_parallel_size
+    if args.enable_dp_attention:  # CoreManager makes every TP rank its own DP rank
+        dp, dp_local, tp = dp * tp, dp_local * tp, 1
     return [(f"pp{p}_" if pp > 1 else "") + (f"dp{d}_tp{t}" if dp > 1 else f"rank_{t}")
             for d in range(dp_local) for p in range(pp) for t in range(tp)]
 
