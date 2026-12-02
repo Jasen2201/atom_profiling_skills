@@ -135,9 +135,10 @@ def check_l2(run, b):
     h = b["l3_handoff"]
     if not h["kernel"]:
         run.fail("l3_handoff.kernel: empty")
-    for key in ("grid", "block"):
-        if not h[key] or not all(isinstance(x, int) and x > 0 for x in h[key]):
-            run.fail(f"l3_handoff.{key}: {h[key]!r}, expected positive integers")
+    for key in ("grid", "block"):  # null where kineto lacks it; L3's counting run fills it
+        v = h[key]
+        if v is not None and not (v and all(isinstance(x, int) and x > 0 for x in v)):
+            run.fail(f"l3_handoff.{key}: {v!r}, expected positive integers")
     if h["shapes"] in (None, "", [], {}):
         run.fail("l3_handoff.shapes: empty")
     for where, env in (("capture.server_env", cap["server_env"]),

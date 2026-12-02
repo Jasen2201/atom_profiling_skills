@@ -417,12 +417,18 @@ straggler (step time over the cross-rank median by more than 10%) plus one
 normal rank. `l2_steps.py --breakdown <rank>` groups kernels by a name-pattern
 table (GEMM, attention, MoE, collective, norm/elementwise, copy, other); lists
 top kernels with grid, block, registers and shared memory from the kineto
-kernel args; overlap = compute time intersected with collective time; graph
+kernel args, each null where the trace lacks it, for L3 to fill (D25a);
+overlap = compute time intersected with collective time; graph
 versus eager from the label kind; launch gaps = GPU window minus the union of
 its kernels. Verdict: "between kernels" when gaps exceed 20% of step time,
 else "few kernels" when the top 5 hold over half of kernel time, else
-"spread". Basis: the owner fixed the rank choice; code: kineto kernel events
-carry `grid`, `block`, `registers per thread`, `shared memory`;
+"spread". Basis: the owner fixed the rank choice, and ruled the nulls on
+PR #27; code: on CUDA, kineto kernel events carry `grid`, `block`,
+`registers per thread` and `shared memory`; measured on gfx942 with the
+container's torch 2.10.0+rocm7.2.4: kernels launched by `hipLaunchKernel`
+or `hipExtModuleLaunchKernel` carry `grid` and `block` only, and
+`hipGraphLaunch` replays carry neither; in a Kimi-K3 trace from gfx1250 on
+HIP 7.16, `hipDrvLaunchKernelEx` launches lack both too;
 `run_labels.py` separates `decode` (CUDAGraph) from `eager_decode`.
 Rejected: Perfetto `trace_processor` SQL, which the owner made an optional
 accelerator for large traces only. Low confidence (see below).
@@ -599,6 +605,14 @@ view, N is that dispatch's 1-based position among the dispatches of its
 `--kernel-iteration-range [N]`, and `l3_att_summary.py` takes rank 0's
 traced dispatch with the handoff's name, grid and block, failing when there
 is none.
+When the handoff's grid or block is null, the counting run supplies both:
+among rank 0's dispatches of the handoff's kernel name, the grid and block
+holding the largest share of that name's total duration, which every later
+step uses and findings record as chosen; null registers and LDS come from
+the same dispatches' `vgpr_count`, `accum_vgpr_count`, `sgpr_count` and
+`lds_size`. Basis: the owner ruled on PR #27; code: the rocpd `kernels`
+view carries grid, workgroup, register counts and LDS size for every
+dispatch, where kineto records none on a graph replay (D20).
 The last dispatch, not the first, because the engine's warmup runs first:
 `ModelRunner.warmup_model` runs one forward on `[0] * seq_len` dummy tokens
 before any request, and a kernel whose grid does not depend on the token
@@ -751,8 +765,8 @@ microseconds), `intrusions` holds no `window` entry, each clock offset has a
 method; l2, one trace per rank directory D18 derives under `inputs/`, no `ATOM_PROFILER_*` flag set to 1,
 when `capture.window` is set a polluted interval with start before end, else
 no `window` entry in `intrusions`, a rank x step row per rank, an L3 handoff with
-kernel, grid, block and shapes, and every `server_env` value under a name
-`redact_env()` matches equal to `<redacted>`; l3, by venue, in-situ and
+kernel and shapes, its grid and block positive integers unless null, and
+every `server_env` value under a name `redact_env()` matches equal to `<redacted>`; l3, by venue, in-situ and
 in-service need the stats CSV of the picked dispatch, non-empty hotspots and counters and a
 consistency result,
 standalone needs a repro command and, when `ktrace` is set, a `.pftrace.gz`

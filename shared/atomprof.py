@@ -113,6 +113,7 @@ def redact_env(env: dict) -> dict:
 # one-item list whose item spec every element must match.
 NUM = (int, float)
 OPT_NUM = (int, float, type(None))
+OPT_LIST = (list, type(None))
 ANY = object
 RANK = (int, str)
 INTRUSIONS = [{"kind": {"window", "collection", "download", "install"},
@@ -151,8 +152,8 @@ REQUIRED = {
         "breakdown": {"rank": RANK, "categories": ANY, "top_kernels": list, "overlap_ms": NUM,
                       "graph_mode": ANY, "launch_gap_share": NUM},
         "kernel_verdict": ANY,
-        "l3_handoff": {"kernel": str, "grid": list, "block": list, "registers": NUM,
-                       "lds_bytes": NUM, "time_share": NUM, "shapes": ANY, "shapes_source": str,
+        "l3_handoff": {"kernel": str, "grid": OPT_LIST, "block": OPT_LIST, "registers": OPT_NUM,
+                       "lds_bytes": OPT_NUM, "time_share": NUM, "shapes": ANY, "shapes_source": str,
                        "step_regime": str, "tp": int, "dcp": int, "family": str,
                        "server_env": (dict, type(None))},
         "intrusions": INTRUSIONS,
