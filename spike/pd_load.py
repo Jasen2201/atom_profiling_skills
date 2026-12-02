@@ -94,27 +94,38 @@ def launch(a, run_dir, extra, procs):
         wait(lambda: socket.create_connection(("127.0.0.1", port), 2).close() is None, f"router :{port}", 120, procs)
 
 
+def listen_overflows():
+    """TcpExt ListenOverflows of this network namespace: SYNs dropped because a listener's accept queue was full."""
+    keys, vals = [l.split() for l in open("/proc/net/netstat") if l.startswith("TcpExt")]
+    return int(dict(zip(keys, vals))["ListenOverflows"])
+
+
 def run_once(a, run_dir, extra):
     run_dir.mkdir(parents=True)
     procs = []
     try:
         launch(a, run_dir, extra, procs)
+        overflows = listen_overflows()
         with open(run_dir / "bench.log", "w") as log:
             subprocess.run([sys.executable, COLLECT, "--output", str(run_dir / "metrics"), "--model", MODEL,
                             "--prefill", "127.0.0.1:18110", "--decode", "127.0.0.1:18120", "--mesh", "127.0.0.1:29010",
                             "--", *A3, "--output-artifact-dir", str(run_dir / "aiperf")], stdout=log, stderr=subprocess.STDOUT,
                            env=dict(os.environ, ATOMESH_PROMETHEUS_BIN=PROMETHEUS))
+        overflows = listen_overflows() - overflows
     finally:
         stop(procs)
     ai = json.loads((run_dir / "aiperf/profile_export_aiperf.json").read_text())
     panels = {p["id"]: p for p in json.loads((run_dir / "metrics/report-data.json").read_text())["panels"]}
-    pts = lambda pid: sum(v is not None for _, v in panels.get(pid, {}).get("series", {}).get("mean") or [])
+    mean = lambda pid: [v for _, v in panels.get(pid, {}).get("series", {}).get("mean") or [] if v is not None]
+    pts = lambda pid: len(mean(pid))
     # AIPerf cancels requests still in flight 30 s after the duration ends and counts them in neither figure.
     cancelled = re.search(r"Phase profiling complete \| completed=\d+, cancelled=(\d+)", (run_dir / "bench.log").read_text())
     return {"requests": ai["request_count"]["avg"], "errors": ai.get("error_request_count", {}).get("avg", 0),
             "cancelled": int(cancelled[1]), "ttft_ms": ai["time_to_first_token"]["avg"],
             "chunk_errors": len(re.findall(r"RDMA chunk (error|FAILED)", (run_dir / "prefill.log").read_text())),
-            "mesh_ttft_points": pts("mesh_ttft"), "pd_kv_transfer_points": pts("pd_kv_transfer")}
+            "mesh_ttft_points": pts("mesh_ttft"), "pd_kv_transfer_points": pts("pd_kv_transfer"),
+            # The run's end state: whether decode drained its KV queue (well under 1 s) or not (seconds).
+            "kv_transfer_end_ms": statistics.median(mean("pd_kv_transfer")[-5:]), "listen_overflows": overflows}
 
 
 def table(out):
