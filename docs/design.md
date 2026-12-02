@@ -417,12 +417,13 @@ straggler (step time over the cross-rank median by more than 10%) plus one
 normal rank. `l2_steps.py --breakdown <rank>` groups kernels by a name-pattern
 table (GEMM, attention, MoE, collective, norm/elementwise, copy, other); lists
 top kernels with grid, block, registers and shared memory from the kineto
-kernel args; overlap = compute time intersected with collective time; graph
+kernel args, registers and shared memory null where the trace lacks them; overlap = compute time intersected with collective time; graph
 versus eager from the label kind; launch gaps = GPU window minus the union of
 its kernels. Verdict: "between kernels" when gaps exceed 20% of step time,
 else "few kernels" when the top 5 hold over half of kernel time, else
 "spread". Basis: the owner fixed the rank choice; code: kineto kernel events
-carry `grid`, `block`, `registers per thread`, `shared memory`;
+carry `grid` and `block`, and on CUDA also `registers per thread` and
+`shared memory` (measured: a ROCm 7.2 ATOM trace has neither);
 `run_labels.py` separates `decode` (CUDAGraph) from `eager_decode`.
 Rejected: Perfetto `trace_processor` SQL, which the owner made an optional
 accelerator for large traces only. Low confidence (see below).
