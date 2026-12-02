@@ -695,7 +695,7 @@ confidence (see below).
 
 **D29. Routing table.** A Markdown table in the L3 SKILL.md: kernel-name
 pattern, family, repro entry (aiter `op_tests` and `op_tests/op_benchmarks`,
-FlyDSL `tests/kernels` and `kernels/*/tools`, else a minimal torch script on
+FlyDSL `tests/kernels`, else a minimal torch script on
 ATOM's call path), KTRACE applicable (FlyDSL only). A repro's numbers count
 only after its kernel name and grid match L2's. Basis: the owner fixed the
 sources and the check; code: FlyDSL `tests/kernels/test_layernorm.py` imports
