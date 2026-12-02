@@ -72,7 +72,7 @@ def counter_events(report):
         tracks += [(i, b.get("series") or {}) for i, b in (panel.get("instances") or {}).items()]
         for instance, series in tracks:
             by_t = defaultdict(dict)
-            for stat, pts in series.items():
+            for stat in series:
                 for t, v in points(series, stat):
                     by_t[t][stat] = v
             name = f"{panel['id']} [{instance}] ({unit})"
@@ -95,16 +95,17 @@ def build_timeline(records, report, phase="profiling"):
 def throughput(records, phase="profiling"):
     """Requests and tokens per second over the phase's first start to last end."""
     metric = load_converter().metric_value
-    rows = [r for r in records if (r.get("metadata") or {}).get("benchmark_phase") == phase
-            or phase is None]
+    rows = [r for r in records if isinstance(r.get("metadata"), dict)
+            and phase in (None, r["metadata"].get("benchmark_phase"))]
+    errors = sum(1 for r in rows if r.get("error"))
     starts = [r["metadata"]["request_start_ns"] for r in rows if "request_start_ns" in r["metadata"]]
     ends = [r["metadata"].get("request_end_ns", 0) for r in rows]
     span_s = (max(ends + starts) - min(starts)) / 1e9 if starts else 0
     if not span_s:
-        return {"requests": len(rows), "duration_s": span_s}
+        return {"requests": len(rows), "errors": errors, "duration_s": span_s}
     tokens = {k: sum(metric(r.get("metrics") or {}, k) or 0 for r in rows)
               for k in ("input_sequence_length", "output_sequence_length")}
-    return {"requests": len(rows), "duration_s": span_s,
+    return {"requests": len(rows), "errors": errors, "duration_s": span_s,
             "requests_per_s": len(rows) / span_s,
             "input_tok_per_s": tokens["input_sequence_length"] / span_s,
             "output_tok_per_s": tokens["output_sequence_length"] / span_s}
