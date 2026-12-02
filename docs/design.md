@@ -361,9 +361,12 @@ with the polluted interval timed by hand.
 `trace_dir`. The rank directories under it are the names
 `ModelRunner.__init__` builds from the server's TP, DP and PP: `rank_<t>`
 when DP is 1, else `dp<d>_tp<t>`, each prefixed `pp<p>_` when PP exceeds
-1. TP, DP and PP come from the server's `/proc/<pid>/cmdline` when local,
-parsed with ATOM's `EngineArgs.add_cli_args` as `api_server.py` builds its
-parser, and are asked for otherwise.
+1. Under `--enable-dp-attention`, `CoreManager.__init__` first multiplies
+DP (and the local DP count) by TP and sets TP to 1, so `-tp 4` gives
+`dp0_tp0` to `dp3_tp0`. TP, DP and PP come from the server's
+`/proc/<pid>/cmdline` when local, parsed with ATOM's
+`EngineArgs.add_cli_args` as `api_server.py` builds its parser, and are
+asked for otherwise.
 `l2_window.py` then waits, up to `ATOM_PROFILER_TIMEOUT` (300 s by
 default), until every rank directory holds one
 `*_ts_*.pt.trace.json.gz` with mtime after the start request and no
