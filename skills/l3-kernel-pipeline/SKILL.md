@@ -26,8 +26,8 @@ The first row that matches wins.
 
 | Kernel name | Family | Repro entry | KTRACE |
 |---|---|---|---|
-| `<stem>_<n>`, `def <stem>` under FlyDSL `kernels/<family>/` | the `kernels/` subdirectory: `norm`, `gemm`, `moe`, `attention`, ... | FlyDSL `tests/kernels/test_*.py` that imports that module, else `kernels/<family>/tools` | yes |
-| defined under aiter `aiter/ops/flydsl/` (`topk_per_row_argmax_*`) | the aiter op | aiter `op_tests/test_flydsl_*.py` for that op | no |
+| `<stem>_<n>`, `def <stem>` under FlyDSL `kernels/<family>/` | the `kernels/` subdirectory: `norm`, `gemm`, `moe`, `attention`, ... | FlyDSL `tests/kernels/test_*.py` that imports that module, else a `tests/kernels/bench_*.py` that does, else a minimal script that builds and launches the kernel from that module | yes |
+| defined under aiter `aiter/ops/flydsl/` (`topk_per_row_argmax_*`) | the aiter op | the aiter `op_tests/` file that imports the `aiter/ops/*.py` entry calling the kernel's wrapper (`topk_per_row_argmax_*`: `aiter/ops/topk_select.py`, so `python3 op_tests/test_topk_select.py -k 1`) | no |
 | `Cijk_*` | GEMM (hipBLASLt) | aiter `op_tests/test_gemm_a16w16.py` | no |
 | `_moe_gemm_*`, `_reduce_grouped_*`, `_ep_*` | MoE (aiter Triton) | aiter `op_tests/triton_tests/moe/`, `op_tests/op_benchmarks/triton/` | no |
 | `aiter::*rmsnorm*`, `*layernorm*` | norm | aiter `op_tests/test_rmsnorm2d*.py`, `test_layernorm2d*.py` | no |
@@ -49,7 +49,8 @@ phases. Run on one GPU that `rocm-smi` shows idle (`HIP_VISIBLE_DEVICES=<g>`).
 
 1. Route the kernel. Without a FlyDSL row, run its repro entry under
    `rocprofv3 --kernel-trace --stats -d <run_dir>/artifacts/rocprof -o repro
-   --output-format csv -- <repro>`, check name and grid, and skip to step 6.
+   --output-format csv -- <repro>`, check name and grid, and skip to step 6;
+   `run.perturbation` is null there.
 2. FlyDSL checkout: the user's, or the root of an importable `flydsl` that
    lives in `<checkout>/build-fly/python_packages`. Check
    `PYTHONPATH=<checkout>/build-fly/python_packages python3 -c "import flydsl.expr.ktrace"`;
@@ -71,8 +72,6 @@ phases. Run on one GPU that `rocm-smi` shows idle (`HIP_VISIBLE_DEVICES=<g>`).
    FLYDSL_KTRACE_DUMP_DIR=<run_dir>/artifacts ... -o ktrace --` and the
    collecting wrapper in `recipes.md` (KTRACE), which writes
    `artifacts/<kernel>_ktrace.pftrace.gz` and `artifacts/ktrace_summary.json`.
-   Tracing through environment variables writes nothing until
-   `ktrace.collect` runs.
 6. Write findings with venue `standalone`: `run.command` the traced command
    line, `run.tool_flags` the KTRACE and rocprofv3 settings,
    `run.consistency` the name and grid check against L2 (null without a
