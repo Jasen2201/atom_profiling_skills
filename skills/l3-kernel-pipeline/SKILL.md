@@ -163,9 +163,14 @@ environment.
 For ATOM's mono kernels, which stamp per-CTA phase times. The server, or an
 in-situ run L3 launches, runs with `ATOM_MONO_TIMELINE=<prefix>` and
 `--enforce-eager`, and writes `<prefix>_r<rank>_s<S>_<i>.pt` files. Copy
-them into `inputs/mono/`. Point names are the comment above `TL_POINTS` in
-the kernel's source (Kimi-K3: `atom/models/kimi_k3/mono/kernels/layer.py`
-under `atom_root()`), in index order:
+them into `inputs/mono/`. Point names are the comments that list the
+timeline points in the kernel's source (Kimi-K3:
+`atom/models/kimi_k3/mono/kernels/layer.py` under `atom_root()`), in index
+order. Take every listed point, wherever the list continues: in Kimi-K3's
+`layer.py` it starts above `TL_POINTS` and runs on through that line and the
+one after it. The name count must equal the point dimension of the stamp
+tensor (`torch.load(<file>).shape[-1]`); a point left unnamed shows as
+`p<k>`.
 
 ```
 python3 <skill-dir>/l3_mono_timeline.py inputs/mono/<prefix>_r*_s*_*.pt --points <n0,n1,...>
