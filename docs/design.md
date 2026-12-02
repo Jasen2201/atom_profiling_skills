@@ -67,7 +67,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-  H[L2 handoff: kernel, grid, shapes, TP, step label, server env] --> MA[l3_one_step.py maps the step label to token-id prompts summing to its tok, and the output length]
+  H[L2 handoff: kernel, grid, shapes, TP, step label, server env] --> MA[l3_one_step.py maps the step label to token-id prompts, summing to its tok for a prefill, and the output length]
   MA --> D{ATT decoder present?}
   D -->|no| ASK[ask, then download 0.1.6 into /workspace/.cache] --> GP
   D -->|yes| GP{TP idle GPUs in rocm-smi?}
@@ -696,7 +696,7 @@ confidence (see below).
 
 **D29. Routing table.** A Markdown table in the L3 SKILL.md: kernel-name
 pattern, family, repro entry (aiter `op_tests` and `op_tests/op_benchmarks`,
-FlyDSL `tests/kernels` and `kernels/*/tools`, else a minimal torch script on
+FlyDSL `tests/kernels`, else a minimal torch script on
 ATOM's call path), KTRACE applicable (FlyDSL only). A repro's numbers count
 only after its kernel name and grid match L2's. Basis: the owner fixed the
 sources and the check; code: FlyDSL `tests/kernels/test_layernorm.py` imports
