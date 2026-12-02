@@ -1,0 +1,191 @@
+import copy
+import json
+import re
+
+import pytest
+
+import atomprof
+from atomprof import atom_root, clock_offset, fetch, read_findings, redact_env
+
+VIEWER = [{"path": "artifacts/x.json.gz", "open_with": "Perfetto UI"}]
+WINDOW = [{"kind": "window", "start_us": 1.0, "end_us": 2.0, "what": "torch profiler"}]
+
+GOOD = {
+    "l1": {
+        "layer": "l1",
+        "inputs": ["inputs/profile_export.jsonl"],
+        "e2e": {
+            "ttft_split_ms": {"routing": None, "prefill_queue": 3.0, "prefill_forward": 40.0,
+                              "kv_transfer_wait": None, "first_decode": None},
+            "itl_vs_batch": [{"batch": 8, "itl_ms": 12.0}],
+            "throughput": {"output_tok_s": 900.0},
+        },
+        "anomalies": [{"start_us": 1.7e15, "end_us": 1.7e15 + 5e6, "role": "standalone",
+                       "instance": "127.0.0.1:8000", "series": "api_ttft", "regime": "bs 64"}],
+        "forward_verdict": {"verdict": "inside", "itl_forward_share": 0.8,
+                            "ttft_forward_share": 0.6, "ttft_queue_share": 0.1},
+        "clock_offsets": [{"host": "node-39", "offset_us": 0.0, "uncertainty_us": 0.0,
+                           "method": "local"}],
+        "intrusions": [],
+        "timeline": "artifacts/l1_timeline.json.gz",
+        "l2_handoff": {"role": "standalone", "instance": "127.0.0.1:8000",
+                       "suggested_window_s": 4, "step_regime": "decode",
+                       "baseline_forward_ms": 11.5},
+        "viewers": VIEWER,
+    },
+    "l2": {
+        "layer": "l2",
+        "capture": {"instance": "127.0.0.1:8000", "window": {"seconds": 4},
+                    "polluted_interval": [1.0, 2.0], "server_profiler_flags": {},
+                    "server_pid": 1234, "server_env": {"HF_TOKEN": "<redacted>"},
+                    "inflation": 1.02, "l1_baseline_forward_ms": 11.5},
+        "ranks": [{"rank": 0, "trace": "inputs/i/rank_0/a_ts_1.pt.trace.json.gz"}],
+        "rank_steps": [{"rank": 0, "steps": 40, "step_ms": 11.0, "compute_ms": 9.0,
+                        "collective_ms": 1.5, "wait_ms": 0.2, "straggler": False,
+                        "dummy_share": None}],
+        "breakdown": {"rank": 0, "categories": {"GEMM": 6.0}, "top_kernels": [],
+                      "overlap_ms": 0.1, "graph_mode": "graph", "launch_gap_share": 0.05},
+        "kernel_verdict": "few kernels",
+        "l3_handoff": {"kernel": "_moe_gemm_a16w4", "grid": [64, 1, 1], "block": [256, 1, 1],
+                       "registers": 128, "lds_bytes": 65536, "time_share": 0.3,
+                       "shapes": {"M": 8}, "shapes_source": "derived",
+                       "step_regime": "decode[bs=8]", "tp": 4, "dcp": 1, "family": "moe",
+                       "server_env": {}},
+        "intrusions": WINDOW,
+        "viewers": VIEWER,
+    },
+    "l3": {
+        "layer": "l3",
+        "run": {"venue": "standalone", "command": "python3 test_layernorm.py",
+                "tool_flags": {}, "arch": "gfx942", "consistency": None, "perturbation": None},
+        "pipeline": {"ktrace": ["artifacts/a.pftrace.gz"]},
+        "verdict": {"class": "memory", "evidence": ["roofline", "stalls"]},
+        "directions": [{"text": "fuse the load", "confidence": "low"}],
+        "intrusions": [],
+        "viewers": VIEWER,
+    },
+}
+
+
+def test_atom_root_is_the_checkout_import_atom_loads():
+    root = atom_root()
+    assert (root / "atom" / "__init__.py").is_file()
+    assert (root / ".github" / "scripts" / "aiperf_to_chrome_trace.py").is_file()
+
+
+def test_fetch_copies_local_file_and_directory(tmp_path):
+    src = tmp_path / "src"
+    (src / "rank_0").mkdir(parents=True)
+    (src / "rank_0" / "t.json.gz").write_bytes(b"trace")
+    (src / "export.jsonl").write_text("{}\n")
+    run_dir = tmp_path / "run"
+
+    got = fetch([str(src / "export.jsonl"), f"{src}/rank_0/"], run_dir)
+
+    inputs = run_dir.resolve() / "inputs"
+    assert got == [inputs / "export.jsonl", inputs / "rank_0"]
+    assert (inputs / "export.jsonl").read_text() == "{}\n"
+    assert (inputs / "rank_0" / "t.json.gz").read_bytes() == b"trace"
+
+
+def test_fetch_from_unreachable_host_lists_one_scp_per_file(tmp_path):
+    srcs = ["user@nohost.invalid:/traces/a.json.gz", "nohost.invalid:/traces/rank_1"]
+    with pytest.raises(RuntimeError) as err:
+        fetch(srcs, tmp_path)
+    dest = tmp_path.resolve() / "inputs" / "nohost.invalid"
+    scp = [line.strip() for line in str(err.value).splitlines() if line.strip().startswith("scp ")]
+    assert scp == [f"scp -r {s} {dest}/" for s in srcs]
+
+
+def test_clock_offset_of_local_host_is_zero():
+    for host in (None, "localhost"):
+        row = clock_offset(host)
+        assert (row["offset_us"], row["uncertainty_us"], row["method"]) == (0.0, 0.0, "local")
+
+
+def test_clock_offset_of_unreachable_host_raises():
+    with pytest.raises(RuntimeError, match="ssh nohost.invalid failed"):
+        clock_offset("nohost.invalid")
+
+
+def _inject(monkeypatch, trips):
+    trips = iter(trips)
+    monkeypatch.setattr(atomprof, "_round_trip", lambda host: next(trips))
+
+
+def test_clock_offset_uses_the_smallest_rtt_midpoint(monkeypatch):
+    # (local send ns, remote ns, local receive ns); the middle trip has the smallest RTT.
+    _inject(monkeypatch, [(0, 5_000_000, 4_000_000),
+                          (10_000_000, 10_300_000, 10_200_000),
+                          (20_000_000, 19_000_000, 21_000_000)])
+    row = clock_offset("node-16")
+    assert row == {"host": "node-16", "offset_us": 200.0, "uncertainty_us": 100.0,
+                   "method": "ssh"}
+
+
+def test_clock_offset_warns_over_one_millisecond(monkeypatch):
+    _inject(monkeypatch, [(0, 950_000, 200_000)] * 3)  # offset 850 us, +/- 100 us
+    assert "warning" not in clock_offset("node-16")
+    _inject(monkeypatch, [(0, 1_050_000, 200_000)] * 3)  # offset 950 us, +/- 100 us
+    row = clock_offset("node-16")
+    assert row["offset_us"] == 950.0 and "over 1 ms" in row["warning"]
+
+
+def test_redact_env_hides_secret_names_only():
+    env = {"HF_TOKEN": "hf_x", "aws_secret_access_key": "s", "DB_PASSWORD": "p",
+           "API_KEY": "k", "PATH": "/bin", "ATOM_USE_TRITON_MOE": "1"}
+    out = redact_env(env)
+    assert out == {"HF_TOKEN": "<redacted>", "aws_secret_access_key": "<redacted>",
+                   "DB_PASSWORD": "<redacted>", "API_KEY": "<redacted>", "PATH": "/bin",
+                   "ATOM_USE_TRITON_MOE": "1"}
+    assert env["HF_TOKEN"] == "hf_x"
+
+
+def _write(run_dir, *blocks):
+    text = "# Findings\n\nProse.\n\n" + "".join(
+        f"```json\n{b if isinstance(b, str) else json.dumps(b, indent=2)}\n```\n\n" for b in blocks)
+    (run_dir / "findings.md").write_text(text)
+    return run_dir
+
+
+@pytest.mark.parametrize("layer", sorted(GOOD))
+def test_read_findings_returns_the_last_block(tmp_path, layer):
+    earlier = {"layer": "l1", "note": "an example block in the prose"}
+    assert read_findings(_write(tmp_path, earlier, GOOD[layer])) == GOOD[layer]
+
+
+def _broken(layer, edit):
+    block = copy.deepcopy(GOOD[layer])
+    edit(block)
+    return block
+
+
+@pytest.mark.parametrize("block, lines", [
+    (_broken("l1", lambda b: b["e2e"]["ttft_split_ms"].pop("routing")),
+     ["e2e.ttft_split_ms.routing: missing"]),
+    (_broken("l1", lambda b: b["forward_verdict"].update(verdict="maybe")),
+     ["forward_verdict.verdict: 'maybe' is not one of ['inside', 'outside']"]),
+    (_broken("l1", lambda b: b.update(timeline=None, viewers={})),
+     ["timeline: NoneType, expected str", "viewers: expected a list"]),
+    (_broken("l2", lambda b: b["intrusions"][0].update(kind="peek")),
+     ["intrusions[0].kind: 'peek' is not one of ['collection', 'download', 'install', 'window']"]),
+    (_broken("l2", lambda b: b["capture"].update(polluted_interval="1-2")),
+     ["capture.polluted_interval: str, expected list or null"]),
+    (_broken("l3", lambda b: b["directions"].append({"text": "x"})),
+     ["directions[1].confidence: missing"]),
+])
+def test_read_findings_reports_each_bad_key(tmp_path, block, lines):
+    with pytest.raises(ValueError) as err:
+        read_findings(_write(tmp_path, block))
+    assert str(err.value).splitlines() == lines
+
+
+@pytest.mark.parametrize("blocks, message", [
+    ((), "no fenced json block"),
+    ((GOOD["l1"], "{not json"), "last json block does not parse"),
+    (({"layer": "l4"},), "layer: expected one of ['l1', 'l2', 'l3']"),
+    (({"layer": ["l1"]},), "layer: expected one of ['l1', 'l2', 'l3']"),
+])
+def test_read_findings_rejects_a_missing_or_unreadable_block(tmp_path, blocks, message):
+    with pytest.raises(ValueError, match=re.escape(message)):
+        read_findings(_write(tmp_path, *blocks) / "findings.md")

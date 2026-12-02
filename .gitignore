@@ -1,3 +1,4 @@
 agent_scratch/
 .claude/agent-team.local.md
 __pycache__/
+atomprof_runs/
