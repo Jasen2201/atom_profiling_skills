@@ -4,9 +4,10 @@
 
 Each input is a `<prefix>_r<rank>_s<S>_<i>.pt` file that ATOM writes under
 `ATOM_MONO_TIMELINE`: an int64 [layer][CTA][point] tensor of `s_memrealtime`
-ticks (100 MHz), 0 where a point was never reached. Per layer and CTA, each
-reached point after the first becomes one `X` slice from the previous reached
-point to it, named after it (a point stamps the end of its phase), from
+ticks (100 MHz), 0 where a point was never reached. Per layer and CTA, reached
+points are ordered by stamp time (kernels stamp out of index order), and each
+one after the first becomes one `X` slice from the point stamped before it to
+it, named after it (a point stamps the end of its phase), from
 `--points` or `p<k>`. pid is one per layer, named `r<rank> L<layer>`; tid is
 the CTA. Each file is anchored on its own: its smallest stamp maps to the
 file's mtime in epoch microseconds, since ticks are not comparable across
@@ -49,7 +50,7 @@ def convert(path, points=None) -> dict:
         events.append({"ph": "M", "name": "process_name", "pid": layer,
                        "args": {"name": f"r{rank} L{layer}"}})
         for cta, row in enumerate(ctas):
-            hits = [(k, t) for k, t in enumerate(row) if t]
+            hits = sorted(((k, t) for k, t in enumerate(row) if t), key=lambda h: h[1])
             for (_, start), (k, end) in zip(hits, hits[1:]):
                 name = points[k] if points and k < len(points) else f"p{k}"
                 events.append({"ph": "X", "name": name, "pid": layer, "tid": cta,

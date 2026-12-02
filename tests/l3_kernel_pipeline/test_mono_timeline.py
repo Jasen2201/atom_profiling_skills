@@ -13,6 +13,7 @@ def write_pt(tmp_path, rank):
     """One timeline file saved by ATOM's own LayerTimeline on CPU."""
     tl = LayerTimeline(str(tmp_path / "tl_k1"), 2, 4, rank, "cpu")
     tl.stamps[0, 0] = tl.stamps.new_tensor([900, 1000, 1100, 1200])
+    tl.stamps[0, 2] = tl.stamps.new_tensor([1000, 1300, 1100, 1200])  # stamped 0,2,3,1
     tl.stamps[1, 3] = tl.stamps.new_tensor([1000, 1500, 0, 2500])  # point 2 unreached
     for _ in range(WARMUP_STEPS + 1):
         tl.step_done(4)
@@ -30,6 +31,9 @@ def test_mono_slices(tmp_path):
         (0, 0, "a", base + 0.0, 1.0),
         (0, 0, "b", base + 1.0, 1.0),
         (0, 0, "c", base + 2.0, 1.0),
+        (0, 2, "b", base + 1.0, 1.0),
+        (0, 2, "c", base + 2.0, 1.0),
+        (0, 2, "a", base + 3.0, 1.0),
         (1, 3, "a", base + 1.0, 5.0),
         (1, 3, "c", base + 6.0, 10.0),
     }
