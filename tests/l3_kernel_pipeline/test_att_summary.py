@@ -86,6 +86,64 @@ def test_count_fails_without_a_matching_dispatch(tmp_path):
         l3_att_summary.main(["count", str(tmp_path), *KA, "--att-gpu-index", "3"])
 
 
+def test_count_without_grid_takes_the_launch_with_most_time(tmp_path, capsys):
+    other_rank(tmp_path / "run_2_results.db")  # 8 x 50 us at GRID on another GPU: not rank 0
+    # Rank 0: GRID holds 3 x 100 us under kernel_id 7 and 8, [9,1,1] 12 x 20 us, so 0.56 of the time;
+    # dispatch 12 is the 14th of kernel_id 7.
+    small = [(d, 7, NAME, [9, 1, 1], 20.0) for d in range(20, 32)]
+    make_db(tmp_path / "run_1_results.db", 3, [
+        (10, 7, NAME, GRID, 100.0), *small[:6], (11, 8, NAME, GRID, 100.0), *small[6:],
+        (12, 7, NAME, GRID, 100.0), (13, 9, "other", [9, 1, 1], 900.0)])
+    con = sqlite3.connect(tmp_path / "run_1_results.db")
+    con.execute(f"UPDATE rocpd_info_kernel_symbol{UUID} SET arch_vgpr_count = 128, accum_vgpr_count = 64,"
+                " sgpr_count = 96 WHERE id = 7")
+    con.execute(f"UPDATE rocpd_kernel_dispatch{UUID} SET group_segment_size = 4096 WHERE kernel_id = 7")
+    con.commit()
+    con.close()
+    l3_att_summary.main(["count", str(tmp_path), "--kernel", NAME, "--att-gpu-index", "3"])
+    got = json.loads(capsys.readouterr().out)
+    assert got == {"kernel": NAME, "grid": GRID, "block": BLOCK, "time_share": 300 / 540, "dispatches": 3,
+                   "vgpr_count": 128, "accum_vgpr_count": 64, "sgpr_count": 96, "lds_bytes": 4096,
+                   "iteration": 14}
+
+
+MARK = "_fill_deferred_decode_ids_kernel"  # ATOM's per-decode-forward kernel
+
+
+def one_step_run(path):
+    """Rank 0 of a decode-step run: warmup and prefill at [9,1,1], two read decodes, the deferred one."""
+    decode = lambda d, us: [(d, 9, MARK, [1, 1, 1], 1.0), (d + 1, 7, NAME, GRID, us), (d + 2, 8, NAME, [5, 1, 1], 80.0)]
+    make_db(path, 3, [(10, 7, NAME, [9, 1, 1], 500.0), (11, 7, NAME, [9, 1, 1], 500.0),
+                      *decode(20, 100.0), *decode(23, 120.0), *decode(26, 900.0)])
+
+
+def test_count_without_grid_reads_the_decodes_before_the_last(tmp_path, capsys):
+    one_step_run(tmp_path / "run_1_results.db")
+    l3_att_summary.main(["count", str(tmp_path), "--kernel", NAME, "--att-gpu-index", "3",
+                         "--step-regime", "decode[bs=32 tok=32 d=32]"])
+    got = json.loads(capsys.readouterr().out)
+    # GRID holds 220 of the read decodes' 380 us; dispatch 24 is the 4th of kernel_id 7, the deferred 27 the 5th.
+    assert (got["grid"], got["time_share"], got["dispatches"], got["iteration"]) == (GRID, 220 / 380, 2, 4)
+
+
+def test_count_without_grid_reads_the_prefill_after_the_warmup(tmp_path, capsys):
+    make_db(tmp_path / "run_1_results.db", 3, [
+        (10, 7, NAME, [9, 1, 1], 900.0), (11, 8, NAME, [5, 1, 1], 10.0),  # warmup
+        (12, 7, NAME, GRID, 100.0), (13, 8, NAME, [5, 1, 1], 10.0),  # prefill
+        (20, 9, MARK, [1, 1, 1], 1.0), (14, 7, NAME, GRID, 50.0), (15, 8, NAME, [5, 1, 1], 10.0)])
+    l3_att_summary.main(["count", str(tmp_path), "--kernel", NAME, "--att-gpu-index", "3",
+                         "--step-regime", "prefill[bs=2 tok=6 ctx=[3, 3]]"])
+    got = json.loads(capsys.readouterr().out)
+    assert (got["grid"], got["time_share"], got["iteration"]) == (GRID, 100 / 110, 2)
+
+
+def test_summary_consistency_reads_only_the_step(tmp_path):
+    one_step_run(tmp_path / "run_1_results.db")
+    stats_csv(tmp_path / "stats_ui_output_agent_14114_dispatch_24.csv", [("s_nop 0", 1, 4, 4)])
+    c = summarise(tmp_path, "--per-call-us", "100", "--step-regime", "decode[bs=32 tok=32 d=32]")["consistency"]
+    assert (c["untraced_dispatches"], c["untraced_median_us"]) == (1, 100.0)
+
+
 def att_run(tmp_path, traced=13):
     other_rank(tmp_path / "run_2_results.db")
     make_db(tmp_path / "run_1_results.db", 3, [

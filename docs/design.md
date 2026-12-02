@@ -67,13 +67,13 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-  H[L2 handoff: kernel, grid, shapes, TP, step label, server env] --> MA[l3_one_step.py maps the step label to token-id prompts, summing to its tok for a prefill, and the output length]
+  H[L2 handoff: kernel, grid, shapes, TP, step label, server env] --> MA[l3_one_step.py maps the step label to token-id prompts, summing to its tok for a prefill, corpus text for a decode, and the output length]
   MA --> D{ATT decoder present?}
   D -->|no| ASK[ask, then download 0.1.6 into /workspace/.cache] --> GP
   D -->|yes| GP{TP idle GPUs in rocm-smi?}
   GP -->|no| STOP[stop and ask the user]
   GP -->|yes, g0 is rank 0| CNT[counting run: rocprofv3 --kernel-trace only, same tree and env]
-  CNT --> N[N = rank 0's index of the last dispatch with the handoff's name, grid and block, within its kernel_id]
+  CNT --> N[in the step L3 reads on rank 0: a null grid and block from the launch with the most time; N = index of the last dispatch with the name, grid and block, within its kernel_id]
   N --> RUN[whole tree: rocprofv3 --kernel-trace --att --att-gpu-index g0 --pmc --kernel-iteration-range N, kernel regex, -o run_%pid%, shutdown timeout 600 s, -- l3_one_step.py with the server's env]
   RUN --> TO{exit 0 within 900 s, rank 0 CSV written?}
   TO -->|no, first time| RUN
@@ -471,12 +471,15 @@ cached prefix), else T split evenly, the first T mod B one longer; output
 length 1, and `--max-num-batched-tokens T` when T exceeds the engine's
 default, so the prefill runs as one chunk. `eager_decode[bs=B ... ctx=C]` gives B prompts of C's values
 less one when all are shown, else of the mean of the shown values less
-one; output length 2. CUDAGraph `decode[bs=R/G ...]` or `decode[bs=G ...]`
+one; output length 16. CUDAGraph `decode[bs=R/G ...]` or `decode[bs=G ...]`
 gives G prompts, the graph's rows its kernels ran at, of the user's input
-length or else 1024; output length 2. Without `--from-label`, `--bs` prompts
-of `--input-length` tokens. Token ids are drawn from the model's vocabulary
-and differ per prompt. The step L3 reads is the run's only prefill, or its decode
-step. It builds the engine with
+length or else 1024; output length 16. Without `--from-label`, `--bs` prompts
+of `--input-length` tokens. A decode label's prompts are contiguous slices,
+at random offsets, of AIPerf's corpus (`aiperf/dataset/generator/assets/shakespeare.txt`)
+tokenized by the model's tokenizer; other prompts' token ids are drawn from
+the model's vocabulary and differ per prompt. The step L3 reads is the run's
+only prefill, or every decode but the last, which only surfaces the final
+token (ATOM's deferred output). It builds the engine with
 `EngineArgs.from_cli_args(...).create_engine()`, calls `generate` once with
 `SamplingParams(max_tokens=<output length>, ignore_eos=True)` under a
 `__main__` guard, and starts no profiler. It runs with `--enforce-eager` and
@@ -488,6 +491,15 @@ run kineto inside rocprofv3; measured: a runner without the `__main__` guard
 died in `multiprocessing.spawn._check_not_importing_main` when the engine
 spawned workers. Eager mode keeps CUDAGraph capture at engine start from
 dispatching the target kernel once per captured batch size under ATT.
+Measured in spike #39 (PR #40 at `f954c8a`, gpt-oss-120b TP4 on node-39,
+`decode[bs=32 tok=32 d=32]`, five runs per variant by the developer and five
+on idle GPUs in review): with random token ids and output length 2, the
+decode `_moe_gemm_a16w4` down grid ran below 0.5x of L2's 0.197 ms in 10 of
+10 runs; with corpus-text prompts and output length 16, reading the decodes
+before the last, both decode grids fell within 0.5x-2x in 10 of 10 runs,
+eager or CUDAGraph (gate-up 0.71-1.03x, down 0.55-0.75x); corpus text at
+output length 2 left the down grid below the band in 4 of 10. Grids move
+between two levels from run to run, so a grid near a band edge can flip.
 code: `atom/model_engine/run_labels.py: build_run_label` writes `bs=<real>/<graph>`
 on the CUDAGraph path when the graph is padded, `tok=<scheduled>/<running>`
 when the forward runs padded rows, the eager path's scheduled `bs` and
@@ -509,7 +521,8 @@ cached prefix. Rejected:
 `profile_offline.py` as is, a second profiler in the process; the agent
 choosing `--bs` and `--input-length` per run, a mapping retyped each time
 and untested; text prompts, whose token count the tokenizer
-decides and `T/B` rounding misses.
+decides and `T/B` rounding misses; random token ids at output length 2 for
+a decode, which ran the decode MoE GEMM's down grid below the band (spike #39).
 
 **D23. Environment and GPUs of the in-situ run.** L3 replays the served
 instance's whole environment that L2 recorded (`server_env`), minus
@@ -601,26 +614,44 @@ when the container is recreated.
 traces with ATT and PMC by a per-process count of each `kernel_id`'s
 dispatches: iteration 1 by default, iteration N under
 `--kernel-iteration-range [N]`. L3 reads, on rank 0, the last dispatch of
-the handoff's kernel name with the handoff's grid and block. A counting run
-(D24's command with kernel trace only) finds it: in rank 0's `kernels`
-view, N is that dispatch's 1-based position among the dispatches of its
-`kernel_id`, ordered by start. The ATT and PMC run then passes
-`--kernel-iteration-range [N]`, and `l3_att_summary.py` takes rank 0's
-traced dispatch with the handoff's name, grid and block, failing when there
-is none.
+the handoff's kernel name with the handoff's grid and block in the step L3
+reads (D22). A counting run (D24's command with kernel trace only) finds
+it: in rank 0's `kernels` view, N is that dispatch's 1-based position among
+the dispatches of its `kernel_id`, ordered by start. The ATT and PMC run
+then passes `--kernel-iteration-range [N]`, and `l3_att_summary.py` takes
+rank 0's traced dispatch with the handoff's name, grid and block in that
+step, failing when there is none.
+The step's forwards are found on rank 0 by ATOM's
+`_fill_deferred_decode_ids_kernel`, which every decode forward launches
+as it stages its input ids, before the model's kernels: a decode step's dispatches start at or after its first dispatch
+and before its last, which opens the decode that only surfaces the final
+token; a prefill step's are the later half of the name's dispatches before
+the first decode, the earlier half being the warmup's, since the warmup and
+the one-chunk prefill are both prefill-path forwards over every layer.
 When the handoff's grid or block is null, the counting run supplies both:
-among rank 0's dispatches of the handoff's kernel name, the grid and block
-holding the largest share of that name's total duration, which every later
-step uses and findings record as chosen; null registers and LDS come from
-the same dispatches' `vgpr_count`, `accum_vgpr_count`, `sgpr_count` and
-`lds_size`. Basis: the owner ruled on PR #27; code: the rocpd `kernels`
+among rank 0's dispatches of the handoff's kernel name in the step L3
+reads, the grid and block holding the largest share of their total
+duration, which every later step uses and findings record as chosen; null
+registers and LDS come from the same trace's `vgpr_count`,
+`accum_vgpr_count`, `sgpr_count` and `lds_size` of the picked dispatch.
+Basis: the owner ruled on PR #27 and, on #23, that the run reads neither
+the warmup, a prefill nor the deferred decode; code: the rocpd `kernels`
 view carries grid, workgroup, register counts and LDS size for every
-dispatch, where kineto records none on a graph replay (D20).
-The last dispatch, not the first, because the engine's warmup runs first:
-`ModelRunner.warmup_model` runs one forward on `[0] * seq_len` dummy tokens
-before any request, and a kernel whose grid does not depend on the token
-count dispatches there at the handoff's grid too, while D22's output length
-makes the step L3 reads the run's last forward of its kind. Basis: measured
+dispatch, where kineto records none on a graph replay (D20);
+`atom/model_engine/model_runner.py: _stage_input_ids` calls
+`fill_deferred_decode_ids` (`atom/model_ops/decode_input_ids.py`) on every
+decode forward when output is deferred, to read the previous forward's
+sampled ids on device; `atom/model_engine/scheduler.py: defers_output` holds
+outside PP and a recurrent-state P/D producer; measured on spike #39's 20
+runs: the dispatches between the first and the last such kernel reprint
+its per-grid medians, 1080 `_moe_gemm_a16w4` dispatches (15 decodes) at
+output length 16; on spike #11's bs 8 run, the halves before the first
+decode hold 72 dispatches each, the warmup's at its 16384-token grids and
+the prefill's at its own.
+The last dispatch in the step, not the first, because the engine's warmup
+runs first: `ModelRunner.warmup_model` runs one forward on `[0] * seq_len`
+dummy tokens before any request, and a kernel whose grid does not depend on
+the token count dispatches there at the handoff's grid too. Basis: measured
 in spike #11 (PR #13 at `6e3be5f`, gpt-oss-120b TP4, bs 8, input 1024,
 output 2, on node-39, 5 of 5 runs, reproduced in review):
 `--kernel-iteration-range [37]` traced the 8200-token prefill's first
@@ -695,7 +726,8 @@ pass nobody has shown to fit.
 
 **D28. Consistency and perturbation.** In rank 0's `kernels` view, the
 target's dispatches with the handoff's name, grid and block must exist, and
-their median duration over the dispatches ATT did not select must fall
+their median duration over the dispatches ATT did not select, in the step
+L3 reads (D25a) for an in-situ run, must fall
 within 0.5x-2x of L2's per-call time; otherwise findings show both values and
 mark the verdict unconfirmed. Perturbation = the duration of the dispatch
 D25a picks over that untraced median, plus the run's wall time. Basis: the
@@ -838,6 +870,14 @@ runs. `--max-num-batched-tokens` traces the warmup's dummy dispatch,
 later dispatch. With `--pmc`, rank 0 intermittently aborts and the tree
 hangs ([#12](https://github.com/jgong5/atom_profiling_skills/issues/12),
 backlog). D24's range, timeout and retry and D25a rest on it.
+
+Spike [#39](https://github.com/jgong5/atom_profiling_skills/issues/39),
+closed by spike PR [#40](https://github.com/jgong5/atom_profiling_skills/pull/40)
+at `f954c8a`, unmerged (`refs/pull/40/head` keeps the scripts). Result:
+corpus-text prompts and output length 16, reading the decodes before the
+last, put both decode `_moe_gemm_a16w4` grids within D28's band in 10 of 10
+runs, eager or CUDAGraph; random token ids at output length 2 did not. D22,
+D25a and D28 rest on it.
 
 No sync issue: this repository forks no upstream, and every ATOM interface
 used exists at `adc8f9d8e4`.

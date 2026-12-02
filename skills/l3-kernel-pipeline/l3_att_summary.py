@@ -4,13 +4,22 @@
 count <rocprof dir>: on the counting run (kernel trace only), print the
   `--kernel-iteration-range` N that traces rank 0's last dispatch with the
   given kernel name, grid and block: its 1-based position among the
-  dispatches of its kernel_id, ordered by start.
+  dispatches of its kernel_id, ordered by start. Without --grid and
+  --block, it first takes the grid and block holding the largest share of
+  the name's time on rank 0 (in the step, with --step-regime), and prints JSON: that launch, its registers
+  and LDS, and N as `iteration`.
 summary <rocprof dir>: on the ATT and PMC run, summarise each
   `stats_ui_output_agent_*_dispatch_*.csv` (top instructions by stall and by
   latency, stall share per instruction class). Given a kernel, grid and
   block, also pick rank 0's traced dispatch of it and add its counters, the
   consistency with L2's per-call time and the perturbation. Writes JSON to
   --out.
+
+With --step-regime, the L2 step label `l3_one_step.py --from-label` ran,
+both modes consider only rank 0's dispatches of the name in the step L3
+reads: for a decode, every decode forward but the last, which only surfaces
+the final token (ATOM's deferred output); for a prefill, the prefill forward,
+never the engine's warmup forward before it.
 
 Rank 0's rocpd db is the one whose kernels ran on the GPU passed to
 rocprofv3 as `--att-gpu-index` (rocpd's `agent_type_index`). `--grid` is in
@@ -35,6 +44,9 @@ CLASSES = (("v_mfma", "mfma"), ("v_smfmac", "mfma"), ("s_waitcnt", "waitcnt"),
            ("global_", "vmem"), ("flat_", "vmem"), ("scratch_", "scratch"))
 INSTS = ("SQ_INSTS_VALU", "SQ_INSTS_MFMA", "SQ_INSTS_LDS", "SQ_INSTS_VMEM_RD")
 _STATS_CSV = re.compile(r"stats_ui_output_agent_\d+_dispatch_(\d+)\.csv$")
+# Launched by every decode forward of ATOM as it stages its input ids, before the
+# model's kernels: it reads the previous forward's sampled ids on device.
+DECODE_MARKER = "_fill_deferred_decode_ids_kernel"
 
 
 def fail(msg):
@@ -78,14 +90,39 @@ def rank0_db(rocprof_dir: Path, gpu: int) -> Path:
     return hits[0]
 
 
-def matching(con, kernel, grid, block, gpu) -> list:
-    """(dispatch_id, kernel_id, duration ns) of the matching dispatches on `gpu`, by start."""
+def step_dispatches(con, kernel, gpu, step):
+    """dispatch_ids of `kernel` on `gpu` in the step L3 reads of a one-step run of label `step`."""
+    marks = [s for (s,) in con.execute("SELECT start FROM kernels WHERE name = ? AND agent_type_index = ?"
+                                       " ORDER BY start", (DECODE_MARKER, gpu))]
+    rows = con.execute("SELECT dispatch_id, start FROM kernels WHERE name = ? AND agent_type_index = ?"
+                       " ORDER BY start, dispatch_id", (kernel, gpu)).fetchall()
+    if step.startswith("prefill"):
+        # The forwards before the first decode are the warmup and the prefill, one chunk each,
+        # both prefill-path forwards over every layer.
+        # ponytail: assumes the name dispatches equally often in both; a marker per forward if not.
+        before = [d for d, s in rows if not marks or s < marks[0]]
+        if len(before) % 2:
+            fail(f"{len(before)} dispatches of {kernel!r} before the first decode on GPU {gpu};"
+                 " expected the warmup's and the prefill's, as many each")
+        return set(before[len(before) // 2:])
+    if len(marks) < 2:
+        fail(f"{len(marks)} decode forwards ({DECODE_MARKER}) on GPU {gpu}; a decode step needs at least 2")
+    return {d for d, s in rows if marks[0] <= s < marks[-1]}
+
+
+def matching(con, kernel, grid, block, gpu, step=None) -> list:
+    """(dispatch_id, kernel_id, duration ns) of the matching dispatches on `gpu`, by start;
+    with `step`, only those in the step L3 reads."""
     work = [g * b for g, b in zip(grid, block)]
-    return con.execute(
+    rows = con.execute(
         "SELECT dispatch_id, kernel_id, duration FROM kernels WHERE name = ? AND agent_type_index = ?"
         " AND grid_x = ? AND grid_y = ? AND grid_z = ?"
         " AND workgroup_x = ? AND workgroup_y = ? AND workgroup_z = ? ORDER BY start, dispatch_id",
         (kernel, gpu, *work, *block)).fetchall()
+    if step is None:
+        return rows
+    ids = step_dispatches(con, kernel, gpu, step)
+    return [r for r in rows if r[0] in ids]
 
 
 def iteration(con, dispatch_id, kernel_id) -> int:
@@ -99,13 +136,42 @@ def describe(args) -> str:
     return f"{args.kernel!r} with grid {args.grid} and block {args.block} on GPU {args.att_gpu_index}"
 
 
-def count(args) -> int:
+def largest_launch(con, kernel, gpu, step=None):
+    """(grid in workgroups, block, its share of the name's time) holding most of `kernel`'s time
+    on `gpu`, within the step L3 reads when `step` is given."""
+    ids = step_dispatches(con, kernel, gpu, step) if step else None
+    time = {}
+    for d, *launch, duration in con.execute(
+            "SELECT dispatch_id, grid_x, grid_y, grid_z, workgroup_x, workgroup_y, workgroup_z, duration"
+            " FROM kernels WHERE name = ? AND agent_type_index = ?", (kernel, gpu)):
+        if ids is None or d in ids:
+            time[tuple(launch)] = time.get(tuple(launch), 0) + duration
+    if not time:
+        fail(f"no dispatch of {kernel!r} on GPU {gpu}" + (f" in the step {step}" if step else ""))
+    work = max(time, key=time.get)
+    block = list(work[3:])
+    return [w // b for w, b in zip(work[:3], block)], block, time[work] / sum(time.values())
+
+
+def count(args):
+    """N for the given launch; without one, the chosen launch with its registers, LDS and N."""
     con = sqlite3.connect(rank0_db(Path(args.rocprof_dir), args.att_gpu_index))
-    rows = matching(con, args.kernel, args.grid, args.block, args.att_gpu_index)
+    chosen = args.grid is None
+    if chosen:
+        args.grid, args.block, share = largest_launch(con, args.kernel, args.att_gpu_index, args.step_regime)
+    rows = matching(con, args.kernel, args.grid, args.block, args.att_gpu_index, args.step_regime)
     if not rows:
         fail(f"no dispatch of {describe(args)}")
     dispatch_id, kernel_id, _ = rows[-1]
-    return iteration(con, dispatch_id, kernel_id)
+    n = iteration(con, dispatch_id, kernel_id)
+    if not chosen:
+        return n
+    vgpr, agpr, sgpr, lds = con.execute(
+        "SELECT vgpr_count, accum_vgpr_count, sgpr_count, lds_size FROM kernels WHERE dispatch_id = ?",
+        (dispatch_id,)).fetchone()
+    return json.dumps({"kernel": args.kernel, "grid": args.grid, "block": args.block, "time_share": share,
+                       "dispatches": len(rows), "vgpr_count": vgpr, "accum_vgpr_count": agpr,
+                       "sgpr_count": sgpr, "lds_bytes": lds, "iteration": n})
 
 
 def counters(con, dispatch_id) -> dict:
@@ -136,7 +202,7 @@ def summary(args) -> dict:
         return out
     db = rank0_db(rocprof, args.att_gpu_index)
     con = sqlite3.connect(db)
-    rows = matching(con, args.kernel, args.grid, args.block, args.att_gpu_index)
+    rows = matching(con, args.kernel, args.grid, args.block, args.att_gpu_index, args.step_regime)
     if not rows:
         fail(f"no dispatch of {describe(args)} in {db.name}")
     traced = [r for r in rows if r[0] in csvs]
@@ -169,16 +235,21 @@ def main(argv=None):
     p.add_argument("mode", choices=("count", "summary"))
     p.add_argument("rocprof_dir")
     p.add_argument("--kernel", help="kernel name as rocpd's kernels view shows it")
-    p.add_argument("--grid", type=lambda s: [int(x) for x in s.split(",")], help="x,y,z in workgroups")
+    p.add_argument("--grid", type=lambda s: [int(x) for x in s.split(",")],
+                   help="x,y,z in workgroups; count without --grid and --block picks the launch")
     p.add_argument("--block", type=lambda s: [int(x) for x in s.split(",")], help="x,y,z")
     p.add_argument("--att-gpu-index", type=int, help="the GPU rocprofv3 was given as --att-gpu-index")
+    p.add_argument("--step-regime", help="the step label l3_one_step.py --from-label ran; reads only that step")
     p.add_argument("--per-call-us", type=float, help="L2's per-call time of the kernel")
     p.add_argument("--wall-s", type=float, help="wall time of the traced run")
     p.add_argument("--out", default="artifacts/l3_att_summary.json")
     args = p.parse_args(argv)
-    if (args.mode == "count" or args.kernel) and None in (args.kernel, args.grid, args.block,
-                                                          args.att_gpu_index):
-        p.error("--kernel, --grid, --block and --att-gpu-index go together; count needs them")
+    if (args.grid is None) != (args.block is None):
+        p.error("--grid and --block go together")
+    if args.mode == "count" and None in (args.kernel, args.att_gpu_index):
+        p.error("count needs --kernel and --att-gpu-index")
+    if args.mode == "summary" and args.kernel and None in (args.grid, args.att_gpu_index):
+        p.error("summary with --kernel needs --grid, --block and --att-gpu-index")
     if args.mode == "count":
         print(count(args))
         return
