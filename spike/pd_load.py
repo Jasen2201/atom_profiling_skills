@@ -60,6 +60,16 @@ def stop(procs):
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL)
             p.wait()
+    # TP workers outlive their leader and keep its ports bound; wait until each group is empty.
+    for p in procs:
+        for _ in range(90):
+            try:
+                os.killpg(p.pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(1)
+        else:
+            os.killpg(p.pid, signal.SIGKILL)
 
 
 def run_once(a, run_dir, extra):
