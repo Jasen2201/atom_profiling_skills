@@ -33,6 +33,11 @@ missing or mistyped key. Two lists appear in every layer:
   making any of them, unless the task already authorises it.
 - `viewers`: `{path, open_with}` for each file a human should open.
 
+Before reporting a run, check it with `python3 <repo>/tools/accept.py
+<layer> <run_dir>`: it prints one line per failed check and exits 1, or
+exits 0 when the block and the artifacts it names pass. `tools/accept.py`
+holds the per-layer checks.
+
 ## Locating ATOM
 
 ATOM facts (launch flags, labels, CI scripts) are read at run time from the
