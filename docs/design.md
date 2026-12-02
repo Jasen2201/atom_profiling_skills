@@ -67,7 +67,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-  H[L2 handoff: kernel, grid, shapes, TP, step label, server env] --> MA[l3_one_step.py maps the step label to --bs, --input-length, --output-length]
+  H[L2 handoff: kernel, grid, shapes, TP, step label, server env] --> MA[l3_one_step.py maps the step label to token-id prompts summing to its tok, and the output length]
   MA --> D{ATT decoder present?}
   D -->|no| ASK[ask, then download 0.1.6 into /workspace/.cache] --> GP
   D -->|yes| GP{TP idle GPUs in rocm-smi?}
@@ -123,8 +123,8 @@ A server already under rocprofv3 ATT and PMC:
 
 ```mermaid
 flowchart TD
-  E[server_env holds ROCPROF_ADVANCED_THREAD_TRACE and ROCPROF_COUNTERS] --> X[ask the user to stop the server, L3 never stops it]
-  X --> O[after exit: ROCPROF_OUTPUT_PATH holds rank 0 stats CSVs and one rocpd db per process]
+  E[server_env holds ROCPROF_ADVANCED_THREAD_TRACE and ROCPROF_COUNTERS] --> R[resolve a relative ROCPROF_OUTPUT_PATH against /proc/server_pid/cwd] --> X[ask the user to stop the server, L3 never stops it]
+  X --> O[after exit: that directory holds rank 0 stats CSVs and one rocpd db per process]
   O --> PK{rank 0 traced a dispatch with the handoff's name, grid and block?}
   PK -->|no| IS[findings: which dispatches were traced, run in situ, S3]
   PK -->|yes| AS[l3_att_summary.py: hotspots, counters, consistency]
@@ -453,14 +453,20 @@ replays (D23).
 
 **D22. One-step runner.** `l3_one_step.py` adds ATOM's
 `EngineArgs.add_cli_args` plus `--bs`, `--input-length`, `--output-length`
-and `--from-label <step_regime>`, which sets the other three from the
-handoff's step label: `prefill[bs=B tok=T ...]`, or `tok=T/R` when padded,
-gives `--bs B --input-length T/B` rounded, output length 1;
-`eager_decode[bs=B ... ctx=C]` gives `--bs B`, the mean of C as input
-length (of the values shown when ATOM truncates C), output length 2;
-CUDAGraph `decode[bs=R/G ...]` or `decode[bs=G ...]` gives `--bs G`, the
-graph's rows its kernels ran at, the user's input length or else 1024,
-output length 2. The step L3 reads is the run's only prefill, or its decode
+and `--from-label <step_regime>`, which sets the prompts and the output
+length from the handoff's step label. Prompts are token-id lists, not
+text, so the run schedules exactly the label's tokens:
+`prefill[bs=B tok=T ...]`, or `tok=T/R` when padded, gives B prompts
+summing to T: the lengths in `ctx` when all are shown and sum to T (no
+cached prefix), else T split evenly, the first T mod B one longer; output
+length 1, and `--max-num-batched-tokens T` when T exceeds the engine's
+default, so the prefill runs as one chunk. `eager_decode[bs=B ... ctx=C]` gives B prompts of C's values
+less one when all are shown, else of the mean of the shown values less
+one; output length 2. CUDAGraph `decode[bs=R/G ...]` or `decode[bs=G ...]`
+gives G prompts, the graph's rows its kernels ran at, of the user's input
+length or else 1024; output length 2. Without `--from-label`, `--bs` prompts
+of `--input-length` tokens. Token ids are drawn from the model's vocabulary
+and differ per prompt. The step L3 reads is the run's only prefill, or its decode
 step. It builds the engine with
 `EngineArgs.from_cli_args(...).create_engine()`, calls `generate` once with
 `SamplingParams(max_tokens=<output length>, ignore_eos=True)` under a
@@ -478,10 +484,23 @@ on the CUDAGraph path when the graph is padded, `tok=<scheduled>/<running>`
 when the forward runs padded rows, the eager path's scheduled `bs` and
 `ctx` (the first three values and a count past five sequences), and no
 `ctx` on the CUDAGraph path; an eager run at the real
-batch would dispatch another grid than the graph replay did. Rejected:
+batch would dispatch another grid than the graph replay did; `ScheduledBatch.context_lens`
+(`atom/model_engine/scheduler.py`) is a prefill's cached plus scheduled
+tokens and a decode's `seq.num_tokens`, the prompt plus the one generated
+token; `LLMEngine.generate` hands its prompts to `LLMEngine.add_request`,
+which takes `list[str | list[int]]` and encodes only a `str`; aiter
+`RoutingData.n_blocks(n_rows, block_m)` sizes the MoE grid from the token
+rows, so a token count off by one can change the prefill grid; measured in
+spike #11: spike #7's text prompt of 1024 words ran 8200 tokens for 8
+sequences, one more per sequence than asked, and `--max-num-batched-tokens
+8192` chunked that prefill off its grid; `EngineArgs.max_num_batched_tokens`
+defaults to 16384; `BlockManager.allocate` defers
+hash registration to after the forward, so prompts in one batch share no
+cached prefix. Rejected:
 `profile_offline.py` as is, a second profiler in the process; the agent
 choosing `--bs` and `--input-length` per run, a mapping retyped each time
-and untested.
+and untested; text prompts, whose token count the tokenizer
+decides and `T/B` rounding misses.
 
 **D23. Environment and GPUs of the in-situ run.** L3 replays the served
 instance's whole environment that L2 recorded (`server_env`), minus
@@ -609,7 +628,10 @@ grid, which is the warmup's when the warmup ran at that grid.
 PMC when L2's `server_env` holds `ROCPROF_ADVANCED_THREAD_TRACE` and
 `ROCPROF_COUNTERS`. It reads the output only after the server exits, which
 the user does: L3 asks and never stops it. The output directory is
-`ROCPROF_OUTPUT_PATH` from that environment, else asked; L3 copies rank 0's
+`ROCPROF_OUTPUT_PATH` from that environment, else asked; a relative one,
+such as the `.` that `-d .` exports, is resolved against
+`/proc/<server_pid>/cwd` before L3 asks, while the process still runs, and
+recorded in `run.tool_flags`. L3 copies rank 0's
 stats CSVs and every rocpd db into `inputs/rocprof/` and reads them with
 D26-D28. The dispatch it reads is the traced one on rank 0 with the
 handoff's name, grid and block; with none, findings list the traced
@@ -620,7 +642,8 @@ with no range set its iteration 1 falls in the warmup's dummy forward
 (D25a), which D28's band then judges. Basis: code: `/opt/rocm/bin/rocprofv3`
 exports `ROCPROF_ADVANCED_THREAD_TRACE`, `ROCPROF_COUNTERS`,
 `ROCPROF_OUTPUT_PATH` and `ROCPROF_KERNEL_FILTER_RANGE` into the
-application's environment; measured in spike #7: rank 0's ATT decode runs
+application's environment, `ROCPROF_OUTPUT_PATH` as `-d` gave it, else its
+own working directory; measured in spike #7: rank 0's ATT decode runs
 at process exit, and ATOM kills a worker after `ATOM_SHUTDOWN_TIMEOUT_S`, so
 findings warn when the server's value is below D24's 600 s. principle: Ask
 before touching shared state. Rejected: `rocprofv3 --attach` to a running
@@ -801,13 +824,6 @@ backlog). D24's range, timeout and retry and D25a rest on it.
 
 No sync issue: this repository forks no upstream, and every ATOM interface
 used exists at `adc8f9d8e4`.
-
-Environment findings for the acceptor, both closed by Ruling:
-[#6](https://github.com/jgong5/atom_profiling_skills/issues/6), A3-A5 now
-name `/data/gpt-oss-120b`; and
-[#8](https://github.com/jgong5/atom_profiling_skills/issues/8),
-`/workspace/aiter` has its composable_kernel submodule initialised, so the
-engine needs no `CK_DIR` (D25a's counting run started without it).
 
 ## Summary
 
