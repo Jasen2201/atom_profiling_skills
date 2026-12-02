@@ -36,20 +36,23 @@ flowchart TD
 ```
 
 L1 never opens a profiler window; its `intrusions` list stays empty unless the
-fallback collection ran, which scrapes `/metrics` only.
+fallback collection ran, which scrapes `/metrics` only and opens no profiler
+window.
 
 ### S2. L2 breaks down one forward step (Goal 3, A4)
 
 ```mermaid
 flowchart TD
   H[L1 handoff or user instruction: instance, regime, baseline] --> X{user names existing traces?}
-  X -->|yes, local or host:path as S6| EX[newest trace per rank dir into inputs/; window and polluted interval null]
+  X -->|yes, local or host:path as S6| EX[newest trace per rank dir into inputs/, window and polluted interval null]
   EX --> S
   X -->|no| Q{task authorises a window?}
   Q -->|no| ASK[ask the user] --> W
   Q -->|yes| W[l2_window.py: POST /start_profile, 3-5 s, POST /stop_profile]
-  W --> WJ[artifacts/l2_window.json: times, polluted interval, trace_dir per rank]
-  WJ --> G[gather each rank's new trace into inputs/]
+  W --> WJ[artifacts/l2_window.json: times, polluted interval, each engine core's rank 0 trace_dir]
+  WJ --> RD[rank directories from the server's TP, DP and PP]
+  RD --> WT[wait until each holds a new finished trace]
+  WT --> G[gather each rank's new trace into inputs/]
   G --> S[l2_steps.py: rank x step table over all ranks]
   S --> RR{straggler?}
   RR -->|no| B0[breakdown of rank 0]
@@ -69,9 +72,14 @@ flowchart TD
   D -->|no| ASK[ask, then download 0.1.6 into /workspace/.cache] --> GP
   D -->|yes| GP{TP idle GPUs in rocm-smi?}
   GP -->|no| STOP[stop and ask the user]
-  GP -->|yes, g0 is rank 0| RUN[whole tree: rocprofv3 --kernel-trace --att --att-gpu-index g0 --pmc, kernel regex, -o run_%pid%, shutdown timeout 600 s, -- l3_one_step.py with the server's env]
-  RUN --> O[artifacts/rocprof: rank 0 stats CSVs and ui_output dirs, one rocpd db per process]
-  O --> PK[pick the traced dispatch with the handoff's grid]
+  GP -->|yes, g0 is rank 0| CNT[counting run: rocprofv3 --kernel-trace only, same tree and env]
+  CNT --> N[N = rank 0's index of the last dispatch with the handoff's name, grid and block, within its kernel_id]
+  N --> RUN[whole tree: rocprofv3 --kernel-trace --att --att-gpu-index g0 --pmc --kernel-iteration-range N, kernel regex, -o run_%pid%, shutdown timeout 600 s, -- l3_one_step.py with the server's env]
+  RUN --> TO{exit 0 within 900 s, rank 0 CSV written?}
+  TO -->|no, first time| RUN
+  TO -->|no, again| FAIL[stop: findings name the failed runs and their logs]
+  TO -->|yes| O[artifacts/rocprof: rank 0 stats CSVs and ui_output dirs, one rocpd db per process]
+  O --> PK[pick rank 0's traced dispatch with the handoff's name, grid and block]
   PK --> AS[l3_att_summary.py: hotspots and stall classes]
   O --> CC[consistency with L2: name, grid, untraced median in band]
   PK --> PM[counters from rocpd pmc_events]
@@ -109,6 +117,19 @@ flowchart TD
   J --> PU[Perfetto UI]
   J --> FD[findings: per-CTA phases, wait phases]
   MC -.-> TS[pytest -k mono on a synthetic tensor]
+```
+
+A server already under rocprofv3 ATT and PMC:
+
+```mermaid
+flowchart TD
+  E[server_env holds ROCPROF_ADVANCED_THREAD_TRACE and ROCPROF_COUNTERS] --> X[ask the user to stop the server, L3 never stops it]
+  X --> O[after exit: ROCPROF_OUTPUT_PATH holds rank 0 stats CSVs and one rocpd db per process]
+  O --> PK{rank 0 traced a dispatch with the handoff's name, grid and block?}
+  PK -->|no| IS[findings: which dispatches were traced, run in situ, S3]
+  PK -->|yes| AS[l3_att_summary.py: hotspots, counters, consistency]
+  AS --> FD2[findings.md with l3 JSON block, venue in_service]
+  FD2 --> ACC[tools/accept.py l3 run_dir]
 ```
 
 ### S6. Offline and remote inputs (Goal 2, backlog #3)
@@ -198,8 +219,10 @@ Schema plus `jsonschema`, a new dependency for key and type checks.
 | l2 | `capture`: instance, window, polluted_interval, server_profiler_flags, server_pid, server_env, inflation, l1_baseline_forward_ms; `ranks` (rank, trace); `rank_steps` (rank, steps, step_ms, compute_ms, collective_ms, wait_ms, straggler, dummy_share); `breakdown`: rank, categories, top_kernels, overlap_ms, graph_mode, launch_gap_share; `kernel_verdict`; `l3_handoff`: kernel, grid, block, registers, lds_bytes, time_share, shapes, shapes_source, step_regime, tp, dcp, family, server_env; `intrusions`; `viewers` |
 | l3 | `run`: venue (in_situ, in_service, standalone), command, tool_flags, arch, consistency, perturbation; `pipeline`: any of att, counters, roofline, mono, ktrace; `verdict`: class, evidence; `directions` (text, confidence); `intrusions`; `viewers` |
 
-`intrusions` records each profiler window, download and install with the
-interval it disturbed (principle: Ask before touching shared state).
+`intrusions` records each profiler window, fallback collection, download
+and install as `{kind, start_us, end_us, what}`, `kind` one of `window`,
+`collection`, `download`, `install` (principle: Ask before touching shared
+state).
 `viewers` lists `{path, open_with}`.
 
 **D7. ATOM_ROOT.** `Path(importlib.util.find_spec("atom").origin).parents[1]`,
@@ -326,18 +349,37 @@ code: ATOM `atom/entrypoints/openai/api_server.py: start_profile, stop_profile`;
 `ModelRunner.start_profiler` does nothing and still returns True when
 `profiler_dir` is None, so a 200 from `/start_profile` proves nothing;
 `ModelRunner.stop_profiler` returns `{"trace_dir", "elapsed"}` after the
-synchronous export, relayed per rank by `LLMEngine.stop_profile`. The owner
+synchronous export, but `LLMEngine.stop_profile` returns one result per
+engine core, rank 0's alone: `engine_utility.py: _handle_stop_profile`
+waits on `call_func("stop_profiler", wait_out=True)`, which reads the
+primary output channel, and only rank 0 gets that channel's address
+(`async_proc.py`, where the runner processes start). The owner
 fixed 3-5 s, confirm first, one instance. Rejected: curl lines in SKILL.md,
 with the polluted interval timed by hand.
 
-**D18. Gathering traces.** From each `trace_dir`, the
-`*_ts_*.pt.trace.json.gz` files with mtime after the start request, copied
-or fetched into `inputs/<instance>/<rank_dir>/`; their count must equal the
-ranks in the response. Basis: code: `ModelRunner.start_profiler` names files
+**D18. Gathering traces.** The profiler root is the parent of a returned
+`trace_dir`. The rank directories under it are the names
+`ModelRunner.__init__` builds from the server's TP, DP and PP: `rank_<t>`
+when DP is 1, else `dp<d>_tp<t>`, each prefixed `pp<p>_` when PP exceeds
+1. TP, DP and PP come from the server's `/proc/<pid>/cmdline` when local,
+parsed with ATOM's `EngineArgs.add_cli_args` as `api_server.py` builds its
+parser, and are asked for otherwise.
+`l2_window.py` then waits, up to `ATOM_PROFILER_TIMEOUT` (300 s by
+default), until every rank directory holds one
+`*_ts_*.pt.trace.json.gz` with mtime after the start request and no
+`.pt.trace.json` of the same stem beside it, and copies or fetches each
+into `inputs/<instance>/<rank_dir>/`; a rank still missing at the limit
+fails the window, named in findings. Basis: code:
+`ModelRunner.start_profiler` names files
 `<worker>_ts_<YYYYmmdd_HHMMSS>_<ms>.pt.trace.json.gz` under
-`<torch_profiler_dir>/<rank_name>` (`rank_<tp>`, `dp<d>_tp<t>`, `pp<p>_...`,
-set in `ModelRunner.__init__`); ATOM's `capture-trace` SKILL.md warns the
-directory keeps earlier traces. Rejected: copying the whole profiler
+`<torch_profiler_dir>/<rank_name>`; its `_on_trace_ready` exports to the
+`.json` path, gzips it into the final name and only then removes the
+`.json`, so a `.gz` with its `.json` beside it is still being written;
+no response names a rank other than 0 (D17); `ATOM_PROFILER_TIMEOUT`
+in `atom/utils/envs.py` is how long `LLMEngine.stop_profile` waits; ATOM's
+`capture-trace` SKILL.md warns the directory keeps earlier traces.
+Rejected: every rank directory found under the root, which picks up
+directories of an earlier launch at another TP; copying the whole profiler
 directory, which picks up earlier windows and capture traces.
 
 When the user names existing traces, a local profiler directory or
@@ -412,9 +454,10 @@ replays (D23).
 **D22. One-step runner.** `l3_one_step.py` adds ATOM's
 `EngineArgs.add_cli_args` plus `--bs`, `--input-length`, `--output-length`
 and `--from-label <step_regime>`, which sets the other three from the
-handoff's step label: `prefill[bs=B tok=T ...]` gives `--bs B
---input-length T/B` rounded, output length 1; `eager_decode[bs=B ...
-ctx=C]` gives `--bs B`, the mean of C as input length, output length 2;
+handoff's step label: `prefill[bs=B tok=T ...]`, or `tok=T/R` when padded,
+gives `--bs B --input-length T/B` rounded, output length 1;
+`eager_decode[bs=B ... ctx=C]` gives `--bs B`, the mean of C as input
+length (of the values shown when ATOM truncates C), output length 2;
 CUDAGraph `decode[bs=R/G ...]` or `decode[bs=G ...]` gives `--bs G`, the
 graph's rows its kernels ran at, the user's input length or else 1024,
 output length 2. The step L3 reads is the run's only prefill, or its decode
@@ -431,8 +474,10 @@ died in `multiprocessing.spawn._check_not_importing_main` when the engine
 spawned workers. Eager mode keeps CUDAGraph capture at engine start from
 dispatching the target kernel once per captured batch size under ATT.
 code: `atom/model_engine/run_labels.py: build_run_label` writes `bs=<real>/<graph>`
-on the CUDAGraph path when the graph is padded, the eager path's scheduled
-`bs` and `ctx`, and no `ctx` on the CUDAGraph path; an eager run at the real
+on the CUDAGraph path when the graph is padded, `tok=<scheduled>/<running>`
+when the forward runs padded rows, the eager path's scheduled `bs` and
+`ctx` (the first three values and a count past five sequences), and no
+`ctx` on the CUDAGraph path; an eager run at the real
 batch would dispatch another grid than the graph replay did. Rejected:
 `profile_offline.py` as is, a second profiler in the process; the agent
 choosing `--bs` and `--input-length` per run, a mapping retyped each time
@@ -455,8 +500,9 @@ the installed aiter lacks `aiter.ops.topk._FLYDSL_HERD_MAX_M`; the installed
 flydsl is 0.3.1 against ATOM's required 0.5.0 or later; and gpt-oss MXFP4 on
 gfx942 asserts `ATOM_USE_TRITON_GEMM or ATOM_USE_TRITON_MOE`
 (`atom/model_ops/fused_moe_triton.py: _swizzle_mxfp4`); measured in spike #7:
-the engine also needed `CK_DIR` (#8), which no `ATOM_*`/`AITER_*` allow-list
-would carry, and ran on the GPUs another user left free. Rejected: an
+the engine also needed `CK_DIR` (#8, since fixed in `/workspace/aiter`),
+which no `ATOM_*`/`AITER_*` allow-list would carry, and ran on the GPUs
+another user left free. Rejected: an
 allow-list of `PYTHONPATH`, `ATOM_*` and `AITER_*`, which drops `CK_DIR` and
 any variable the next environment problem adds.
 
@@ -466,6 +512,7 @@ run with `artifacts/rocprof/` as its working directory:
 ```
 ATOM_SHUTDOWN_TIMEOUT_S=600 HIP_VISIBLE_DEVICES=<g0,g1,...> \
 rocprofv3 --kernel-trace --kernel-include-regex <target> \
+  --kernel-iteration-range [<N>] \
   --att --att-gpu-index <g0> --att-library-path <decoder dir> \
   --pmc SQ_WAVES SQ_INSTS_VALU SQ_INSTS_MFMA SQ_INSTS_LDS SQ_INSTS_VMEM_RD \
         SQ_BUSY_CYCLES TCC_HIT_sum TCC_MISS_sum GRBM_GUI_ACTIVE \
@@ -476,9 +523,14 @@ Each process writes `run_<pid>_results.db` (rocpd SQLite, views `kernels`,
 `pmc_events`); rank 0's process also writes
 `stats_ui_output_agent_<a>_dispatch_<d>.csv` and `ui_output_agent_<a>_dispatch_<d>/`
 per traced dispatch. `--kernel-include-regex` limits ATT and PMC to the
-target; the kernel trace keeps every kernel, which D28 uses.
-`ATOM_SHUTDOWN_TIMEOUT_S` defaults to 600 s and is the skill's knob for a
-longer decode. Basis: measured in spike #7 (PR #9 at `c6a2af2`, gpt-oss-120b
+target; the kernel trace keeps every kernel, which D28 uses. The counting
+run before it (D25a) is the same command without `--kernel-iteration-range`,
+`--att*` and `--pmc`. `ATOM_SHUTDOWN_TIMEOUT_S` defaults to 600 s and is the
+skill's knob for a longer decode. L3 starts the tree in its own process
+group and kills that group when the run passes 900 s; a run that times
+out, exits non-zero or leaves rank 0 without a stats CSV is retried once,
+and a second failure stops the run with both logs named in findings.
+Basis: measured in spike #7 (PR #9 at `c6a2af2`, gpt-oss-120b
 TP4 on node-39, 5 of 5 runs, reproduced in review): this launch with three of
 the counters exits 0 with rank 0's decoded CSVs in about 229 s against 69 s
 unprofiled; with a shared `-o run` every process writes the same code-object
@@ -495,7 +547,14 @@ application per counter pass, each pass reloading a 120B engine; a
 `sitecustomize` hook giving the tool environment only to `ModelRunner0`,
 which spike #7 also ran cleanly, at the same wall time but with an import
 hook to maintain; `rocprofv3 --attach`, under which rank 0 or rocprofv3
-died with SIGSEGV in every spike run.
+died with SIGSEGV in every spike run. The timeout and retry: measured in
+spike #11 (PR #13 at `6e3be5f`): with `--pmc`, rank 0 intermittently aborts
+with `HSA Err: 4118` and the tree hangs until killed (#12, root cause open
+upstream), while each clean run of this launch in spikes #7 and #11 took
+about 175 to 230 s, so
+900 s leaves room for a slower dispatch without waiting out a hang for
+long. Rejected: dropping `--pmc` to avoid the abort, which loses the
+counters A5 asks for.
 
 **D25. ATT decoder.** Detected as `librocprof-trace-decoder.so` on
 `ROCPROF_ATT_LIBRARY_PATH`, in `/opt/rocm/lib`, or in
@@ -510,26 +569,62 @@ the library; measured: that tarball decoded ATT on gfx942 here. Rejected:
 installing the .deb into `/opt/rocm`, which changes the image and is lost
 when the container is recreated.
 
-**D25a. Which dispatch L3 reads.** rocprofv3 traces, with ATT and PMC,
-the first dispatch of each kernel symbol (`kernel_id`) the regex matches.
-L3 reads the traced dispatch on rank 0 whose grid and block equal the
-handoff's. How the run traces that dispatch when an earlier pass, such as
-the engine warmup, dispatched its symbol first at another grid waits on
-spike [#11](https://github.com/jgong5/atom_profiling_skills/issues/11);
-D24's launch gains the options it names. Until then, a run with no matching
-traced dispatch fails A5. Basis: reference:
-[rocprofiler-sdk thread trace](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/latest/how-to/using-thread-trace.html)
-says only the first instance of a repeated kernel is traced; measured on
-spike #7's rank 0 db (bs 1, 128 tokens, output length 1): six symbols of
-the target over three passes, one grid each, all six traced;
-measured while revising this design (bs 8, 1024 tokens, output length 2,
-D24's launch with three counters, exit 0 in 300 s): the decode-sized symbol
-was traced at its only grid, but the 8192-token prefill reused the engine
-warmup's symbol at another grid and got no ATT; adding
-`--kernel-iteration-range [36]` aborted rank 0 with `Failed to iterate ATT
-data` (HSA error 4118) right after its first trace and left the tree hung,
-in one undiagnosed run. Rejected: cutting a later dispatch from scope, which
-fails A5 whenever the handoff's dispatch is not its symbol's first.
+**D25a. Which dispatch L3 reads.** rocprofv3 picks the dispatches it
+traces with ATT and PMC by a per-process count of each `kernel_id`'s
+dispatches: iteration 1 by default, iteration N under
+`--kernel-iteration-range [N]`. L3 reads, on rank 0, the last dispatch of
+the handoff's kernel name with the handoff's grid and block. A counting run
+(D24's command with kernel trace only) finds it: in rank 0's `kernels`
+view, N is that dispatch's 1-based position among the dispatches of its
+`kernel_id`, ordered by start. The ATT and PMC run then passes
+`--kernel-iteration-range [N]`, and `l3_att_summary.py` takes rank 0's
+traced dispatch with the handoff's name, grid and block, failing when there
+is none.
+The last dispatch, not the first, because the engine's warmup runs first:
+`ModelRunner.warmup_model` runs one forward on `[0] * seq_len` dummy tokens
+before any request, and a kernel whose grid does not depend on the token
+count dispatches there at the handoff's grid too, while D22's output length
+makes the step L3 reads the run's last forward of its kind. Basis: measured
+in spike #11 (PR #13 at `6e3be5f`, gpt-oss-120b TP4, bs 8, input 1024,
+output 2, on node-39, 5 of 5 runs, reproduced in review):
+`--kernel-iteration-range [37]` traced the 8200-token prefill's first
+`_moe_gemm_a16w4` dispatch after the warmup's 36, with a decoded stats CSV
+and 36 `pmc_events` rows, at 0.91-0.92x the untraced median; code:
+`is_targeted_kernel` in rocprofiler-sdk `tool.cpp` at the 7.2.4 revision
+`97f5574fe2` counts each `kernel_id`'s dispatches per process from 1;
+measured while revising this design, on GPUs 0-3 without `CK_DIR`: the
+counting run exited 0 in 73 s with the same `kernel_id`s, grids and
+per-grid counts on rank 0 as the spike's ATT runs, giving N = 72 for the
+prefill grid; `--kernel-iteration-range [72]` then exited 0 in 201 s and
+traced that dispatch with a decoded stats CSV and 36 `pmc_events` rows, at
+0.97x the untraced median, one run.
+Rejected: `--max-num-batched-tokens` sized to the step, which traces the
+warmup's dispatch on dummy tokens; `--selected-regions` with roctx around
+the step, which in 7.2.4 fails every rank's db write once `--pmc` is set;
+`--att-consecutive-kernels`, which still starts at each symbol's first
+dispatch (all measured in spike #11); the first dispatch at the handoff's
+grid, which is the warmup's when the warmup ran at that grid.
+
+**D25b. In-service rocprofv3.** L3 takes the in-service venue for ATT and
+PMC when L2's `server_env` holds `ROCPROF_ADVANCED_THREAD_TRACE` and
+`ROCPROF_COUNTERS`. It reads the output only after the server exits, which
+the user does: L3 asks and never stops it. The output directory is
+`ROCPROF_OUTPUT_PATH` from that environment, else asked; L3 copies rank 0's
+stats CSVs and every rocpd db into `inputs/rocprof/` and reads them with
+D26-D28. The dispatch it reads is the traced one on rank 0 with the
+handoff's name, grid and block; with none, findings list the traced
+dispatches and point to the in-situ run. `run.tool_flags` records the
+server's `ROCPROF_KERNEL_FILTER_RANGE`, but L3 never proposes one for a
+server: the server's count before a given request depends on its load, and
+with no range set its iteration 1 falls in the warmup's dummy forward
+(D25a), which D28's band then judges. Basis: code: `/opt/rocm/bin/rocprofv3`
+exports `ROCPROF_ADVANCED_THREAD_TRACE`, `ROCPROF_COUNTERS`,
+`ROCPROF_OUTPUT_PATH` and `ROCPROF_KERNEL_FILTER_RANGE` into the
+application's environment; measured in spike #7: rank 0's ATT decode runs
+at process exit, and ATOM kills a worker after `ATOM_SHUTDOWN_TIMEOUT_S`, so
+findings warn when the server's value is below D24's 600 s. principle: Ask
+before touching shared state. Rejected: `rocprofv3 --attach` to a running
+server, which died in every spike #7 run.
 
 **D26. ATT summary.** `l3_att_summary.py <rocprof dir>` reads each
 `stats_ui_output_agent_*_dispatch_*.csv` (`CodeObj, Vaddr, Instruction,
@@ -629,13 +724,13 @@ venue and a formula hides which evidence decided.
 **D33. `tools/accept.py <layer> <run_dir>`.** Checks `REQUIRED[layer]`, then
 the artifacts the block names: l1, the timeline parses, holds AIPerf `X`
 events and `C` counter events, every `ts` lies in 1e15-1e17 (epoch
-microseconds), `intrusions` is empty, each clock offset has a method; l2, one
-trace per listed rank under `inputs/`, no `ATOM_PROFILER_*` flag set to 1,
+microseconds), `intrusions` holds no `window` entry, each clock offset has a
+method; l2, one trace per rank directory D18 derives under `inputs/`, no `ATOM_PROFILER_*` flag set to 1,
 when `capture.window` is set a polluted interval with start before end, else
-no window in `intrusions`, a rank x step row per rank, an L3 handoff with
+no `window` entry in `intrusions`, a rank x step row per rank, an L3 handoff with
 kernel, grid, block and shapes, and every `server_env` value under a name
-`redact_env()` matches equal to `<redacted>`; l3, by venue, in-situ needs the
-stats CSV of the picked dispatch, non-empty hotspots and counters and a
+`redact_env()` matches equal to `<redacted>`; l3, by venue, in-situ and
+in-service need the stats CSV of the picked dispatch, non-empty hotspots and counters and a
 consistency result,
 standalone needs a repro command and, when `ktrace` is set, a `.pftrace.gz`
 that gunzips; every layer needs viewers whose paths exist. It prints one line
@@ -693,22 +788,26 @@ engine with a clean exit, 5 of 5 runs; `--attach` failed. D22, D23, D24,
 D25a, D27 and D28 rest on it.
 
 Spike [#11](https://github.com/jgong5/atom_profiling_skills/issues/11),
-open: which rocprofv3 options trace, with ATT and PMC, a dispatch that is not
-its kernel symbol's first. D25a and D24's option set wait on it.
+closed by spike PR [#13](https://github.com/jgong5/atom_profiling_skills/pull/13)
+at `6e3be5f`, unmerged (`refs/pull/13/head` keeps the scripts). Result:
+`--kernel-iteration-range [N]` traces a later dispatch with ATT and PMC on
+rank 0, N the 1-based per-process count of that `kernel_id`'s dispatches;
+`[37]` caught the prefill's `_moe_gemm_a16w4` after the warmup's 36, 5 of 5
+runs. `--max-num-batched-tokens` traces the warmup's dummy dispatch,
+`--selected-regions` loses PMC, `--att-consecutive-kernels` never reaches a
+later dispatch. With `--pmc`, rank 0 intermittently aborts and the tree
+hangs ([#12](https://github.com/jgong5/atom_profiling_skills/issues/12),
+backlog). D24's range, timeout and retry and D25a rest on it.
 
 No sync issue: this repository forks no upstream, and every ATOM interface
 used exists at `adc8f9d8e4`.
 
-Environment findings for the acceptor, both open for the owner and neither
-blocking the design:
-[#6](https://github.com/jgong5/atom_profiling_skills/issues/6), the
-acceptance model path `/data/models/gpt-oss-120b` does not resolve in the
-container (the same model is at `/data/gpt-oss-120b`); and
+Environment findings for the acceptor, both closed by Ruling:
+[#6](https://github.com/jgong5/atom_profiling_skills/issues/6), A3-A5 now
+name `/data/gpt-oss-120b`; and
 [#8](https://github.com/jgong5/atom_profiling_skills/issues/8),
-`/workspace/aiter` has an empty composable_kernel submodule, so an ATOM
-engine needs `CK_DIR` until it is resolved. A3-A5 run against whichever
-fix the owner picks; D23 carries `CK_DIR` from the server's environment if
-it is set there.
+`/workspace/aiter` has its composable_kernel submodule initialised, so the
+engine needs no `CK_DIR` (D25a's counting run started without it).
 
 ## Summary
 
@@ -748,7 +847,7 @@ ATOM or FlyDSL checkouts (D22, D30).
 | T2 L1 | T1 | A3: `accept.py l1` exits 0 on the local deployment | 450 | 150 |
 | T3 L2 | T2 (A4 needs A3's baseline) | A4: `accept.py l2` exits 0 | 550 | 200 |
 | T4 mono converter | T1 | A7: `pytest tests -q -k mono` selects and passes | 90 | 70 |
-| T5 L3 | T3 (A4's handoff), T4, spike #11 (D25a) | A5 and A6: `accept.py l3` exits 0 on both run dirs | 550 | 200 |
+| T5 L3 | T3 (A4's handoff), T4 | A5 and A6: `accept.py l3` exits 0 on both run dirs | 550 | 200 |
 
 **Acceptance trace.**
 
@@ -758,8 +857,8 @@ ATOM or FlyDSL checkouts (D22, D30).
 | A2 | D34, every task's tests |
 | A3 | S1; D5-D9, D12-D16, D33; T2 |
 | A4 | S2; D17-D21, D33; T3 |
-| A5 | S3; D22-D28, D32, D33; T5; D25a waits on spike #11 |
+| A5 | S3; D22-D28, D32, D33; T5 |
 | A6 | S4; D29, D30, D33; T5 |
 | A7 | S5; D31, D34; T4 |
 | Goal 2 remote inputs, backlog #3 | S6; D8, D9 |
-| Goal 4 in-service, backlog #4 and #5 | S5; D31, D24-D26 |
+| Goal 4 in-service, backlog #4 and #5 | S5; D31, D24-D26, D25b |
