@@ -199,6 +199,14 @@ def test_broken_run_fails_with_one_line(tmp_path, case, edit, expected):
     assert code == 1 and len(lines) == 1 and expected in lines[0], lines
 
 
+def test_l2_handoff_may_leave_grid_block_registers_and_lds_null(tmp_path):
+    # Kineto records none of them on a graph replay; L3 fills them later.
+    layer, run, block = make(tmp_path, "l2")
+    block["l3_handoff"].update(grid=None, block=None, registers=None, lds_bytes=None)
+    write_findings(run, block)
+    assert accept(layer, run) == (0, [])
+
+
 def test_symlinked_inputs_fails_with_one_line(tmp_path):
     layer, run, block = make(tmp_path, "l2")
     (run / "inputs").rename(tmp_path / "inputs")

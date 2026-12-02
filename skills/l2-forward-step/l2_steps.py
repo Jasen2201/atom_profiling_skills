@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rank x step table and one rank's breakdown over per-rank kineto traces.
 
-    l2_steps.py <trace>... [--breakdown RANK] [--kind KIND] [-o OUT]
+    l2_steps.py <trace>... [--breakdown RANK] [--kind KIND]
 
 Each trace is one rank's `*.pt.trace.json(.gz)`; the rank is named after the
 trace's directory (`rank_0`, `dp1_tp0`, ...). A step is a `user_annotation`
@@ -134,8 +134,9 @@ def breakdown(rank, steps, kind=None):
             categories[category(k["name"])] += k["dur"]
             key = (k["name"], tuple(args.get("grid", ())), tuple(args.get("block", ())))
             g = groups.setdefault(key, {
+                # ROCm kineto records no registers or shared memory, and no grid
+                # or block on graph replays; each stays null where missing.
                 "name": k["name"], "grid": args.get("grid"), "block": args.get("block"),
-                # ROCm kineto records neither; they stay null there.
                 "registers": args.get("registers per thread"),
                 "shared_memory": args.get("shared memory"),
                 "calls": 0, "total_us": 0.0, "step_regime": step["label"]})
@@ -168,7 +169,6 @@ def main(argv=None):
     p.add_argument("traces", nargs="+", help="one kineto trace per rank, in its rank directory")
     p.add_argument("--breakdown", metavar="RANK", help="rank directory name to break down")
     p.add_argument("--kind", help="label kind to break down, e.g. decode or eager_decode")
-    p.add_argument("-o", "--out", help="also write the JSON here")
     a = p.parse_args(argv)
     ranks, traces, input_dims = {}, {}, False
     for trace in a.traces:
@@ -186,10 +186,7 @@ def main(argv=None):
         if a.breakdown not in ranks:
             p.error(f"--breakdown {a.breakdown}: not one of {sorted(ranks)}")
         out["breakdown"], out["kernel_verdict"] = breakdown(a.breakdown, ranks[a.breakdown], a.kind)
-    text = json.dumps(out, indent=1)
-    if a.out:
-        Path(a.out).write_text(text + "\n")
-    print(text)
+    print(json.dumps(out, indent=1))
 
 
 if __name__ == "__main__":

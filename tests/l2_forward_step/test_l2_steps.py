@@ -46,9 +46,10 @@ def write_trace(path, steps, shapes=False, extra=()):
 
 
 def step(label, compute_us, collective_us):
+    # The collective carries no grid or block, as ROCm kineto records a graph replay.
     return label, [("Cijk_gemm_bf16", compute_us, GEMM),
                    ("ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>)", collective_us,
-                    {"grid": [8, 1, 1], "block": [512, 1, 1]})]
+                    {})]
 
 
 @pytest.fixture
@@ -113,7 +114,8 @@ def test_breakdown_top_kernels_categories_and_verdict(two_ranks):
                     "step_regime": LABELS[0], "total_ms": 24.0, "per_call_ms": 8.0,
                     "time_share": round(24 / 36.9, 4)}
     nccl = b["top_kernels"][1]
-    assert (nccl["registers"], nccl["shared_memory"], nccl["per_call_ms"]) == (None, None, 4.0)
+    assert [nccl[k] for k in ("grid", "block", "registers", "shared_memory")] == [None] * 4
+    assert nccl["per_call_ms"] == 4.0
     assert b["overlap_ms"] == 0.0
     assert b["launch_gap_share"] == round(0.9 / 36.9, 4)
     assert b["graph_mode"] == "mixed"
