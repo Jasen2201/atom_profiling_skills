@@ -216,10 +216,11 @@ def read_findings(path) -> dict:
         block = json.loads(blocks[-1])
     except json.JSONDecodeError as e:
         raise ValueError(f"{path}: last json block does not parse: {e}") from None
-    if not isinstance(block, dict) or block.get("layer") not in REQUIRED:
+    layer = block.get("layer") if isinstance(block, dict) else None
+    if not isinstance(layer, str) or layer not in REQUIRED:
         raise ValueError(f"{path}: layer: expected one of {sorted(REQUIRED)}")
     problems = []
-    _check(block, REQUIRED[block["layer"]], "", problems)
+    _check(block, REQUIRED[layer], "", problems)
     if problems:
         raise ValueError("\n".join(problems))
     return block

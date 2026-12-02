@@ -184,6 +184,7 @@ def test_read_findings_reports_each_bad_key(tmp_path, block, lines):
     ((), "no fenced json block"),
     ((GOOD["l1"], "{not json"), "last json block does not parse"),
     (({"layer": "l4"},), "layer: expected one of ['l1', 'l2', 'l3']"),
+    (({"layer": ["l1"]},), "layer: expected one of ['l1', 'l2', 'l3']"),
 ])
 def test_read_findings_rejects_a_missing_or_unreadable_block(tmp_path, blocks, message):
     with pytest.raises(ValueError, match=re.escape(message)):
