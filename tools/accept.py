@@ -263,7 +263,6 @@ class Page(HTMLParser):
     # A browser and html.parser can end these at different places; the generator writes none.
     def handle_startendtag(self, tag, attrs):
         self.refused.append(f"<{tag}/>")
-        super().handle_startendtag(tag, attrs)
 
     def handle_decl(self, decl):
         if decl != "DOCTYPE html":
