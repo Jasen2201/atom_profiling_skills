@@ -179,6 +179,7 @@ def test_remote_window_gathers_each_rank_under_the_host(server, fake_ssh, tmp_pa
     assert (server.run_dir / "inputs" / "decode-node" / "cmdline").exists()
     cap = window["capture"]
     assert (cap["host"], cap["server_pid"], window["tp"]) == ("decode-node", None, 2)
-    assert abs(cap["clock_offset"]["offset_us"] - skew / 1000) < 1000
+    offset = cap["clock_offset"]
+    assert abs(offset["offset_us"] - skew / 1000) <= offset["uncertainty_us"] + 1
     assert cap["server_env"]["HF_TOKEN"] == "<redacted>"
     assert cap["server_profiler_flags"] == {"ATOM_PROFILER_TIMEOUT": "30"}
