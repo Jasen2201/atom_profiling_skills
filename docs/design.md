@@ -1207,8 +1207,8 @@ other than l1, l2, l3 stops the generator with one line per run. It writes
 names relative to `<out>`. Runs are ordered by layer, then path. The page
 holds no generation time, random id or path of the generating host; values
 the runs recorded, such as `meta.model` or an anomaly's times, appear as
-recorded. Numbers have fixed precision, so the same runs give the same
-bytes in any argument order.
+recorded. Numbers the generator computes have fixed precision, so the
+same runs give the same bytes in any argument order.
 The SKILL.md passes `--out ./atomprof_runs/overview-<UTC stamp>/` (D5's
 naming). Basis: the owner's build decisions on #62 (a deterministic
 generator, `--lang`, `inputs.json`); #61 Goal 5; code:
@@ -1231,7 +1231,9 @@ name already carries the time.
 
 The page result is `mismatch` when any pair mismatches, else `one` when
 every pair matched, else `partial`; `none` when no pair exists (one layer
-chosen). The summary shows the result and every pair with both values.
+chosen). The summary shows the result and every pair with both values as
+recorded: each number by `repr`, which prints any two different floats
+differently, so a mismatched pair cannot print equal.
 Basis: the owner's build decision on #62 fixes the two comparisons; code:
 `skills/l2-forward-step/SKILL.md` (Inflation) copies L1's
 `baseline_forward_ms` into `l1_baseline_forward_ms`, and
@@ -1311,9 +1313,13 @@ directory has none; the usage line lists `overview` beside the layers.
    `accept.py` (the SVG elements are shapes, `<text>` and `<title>`; no
    `<image>`, `<use>`, `<feImage>` or `<foreignObject>`; no `style` or
    `on*` attribute); `href` appears only on `<a>`, as a relative path with
-   no scheme and no leading `/`; the `<style>` text holds no `url(` or
-   `@import`. So neither an http or https resource nor a second file
-   loads;
+   no scheme and no leading `/`; the `<style>` text is drawn from a
+   character allowlist in `accept.py` (ASCII letters, digits, whitespace
+   and `# . , : ; { } % - _ > * [ ] =`), so it holds no quote, backslash,
+   `@` or `(`, and the generator writes colours in hex. Without `(` no CSS
+   function such as `url()` or `image-set()` exists, without `@` no
+   `@import`, and without a backslash no escape spells either. So neither
+   an http or https resource nor a second file loads;
 3. a `<section data-run="<path>" data-layer="<layer>">` per run in
    `inputs.json`;
 4. the `data-result` of `#same-analysis` equals D45's result recomputed
@@ -1329,8 +1335,9 @@ recomputation shows; code: `accept.py: main` dispatches on the first
 argument, `accept.py: check` reads and validates the findings block before
 any `CHECKS` entry, and the module imports `atomprof` by path. Rejected: an
 entry in `CHECKS`, which `check` never reaches without a findings.md;
-a list of refused attributes and elements, which misses SVG's `href` and
-`xlink:href` on `<image>`, `<use>` and `<feImage>` (principle: Make
+a list of refused attributes, elements and CSS tokens, which misses SVG's
+`href` and `xlink:href` on `<image>`, `<use>` and `<feImage>`, and CSS
+`image-set("https://...")` or an escaped `u\72l(` (principle: Make
 illegal states unrepresentable; fail fast, whose inputs pass a list of
 what is read); taking the allowlists from `overview.py`, where a
 generator change would widen its own check;
@@ -1366,8 +1373,9 @@ covers: a Chinese and an English page (`lang`, `data-t` text); a layer with
 two runs; a mismatched choice; a null baseline giving `partial`; equal bytes
 for the runs in two orders; a block lacking optional keys still renders.
 `tests/tools/test_accept.py` gains a generated page that passes and one
-broken page per D49 check, check 2's by an inline SVG
-`<image href="https://...">`. Basis: #61 A2; D34. Rejected: fixtures
+broken page per D49 check, check 2's twice: an inline SVG
+`<image href="https://...">`, and a `<style>` holding
+`image-set("https://...")`. Basis: #61 A2; D34. Rejected: fixtures
 copied from the acceptance runs, megabytes of traces for fields a few lines hold.
 
 ### Checker, tests, gate
