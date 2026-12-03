@@ -67,6 +67,16 @@ decode role (both `standalone` when aggregated):
 | `decode_batch_size` | real decode rows per forward |
 | `prefill_context_tokens`, `decode_context_tokens` | batch context tokens |
 
+## PD transfer path
+
+No report-data series tells the relay path from chunked transfer; the
+prefill server's configuration does. Chunked transfer is on when the
+prefill's `--kv-transfer-config` JSON (its `cmdline`, NUL-separated as in
+`/proc`) has a Mooncake producer entry with `"enable_chunked_transfer":
+true`, or when `curl -s <prefill>/kv_transfer_info` returns a
+`chunked_transfer` key (ATOM `atom/entrypoints/openai/api_server.py:
+kv_transfer_info`). Otherwise the router takes the relay path.
+
 ## OpenTelemetry spans (OTLP JSON)
 
 Only when the deployment exports spans (`ATOM_ENABLE_OTEL_TRACE=1`, see

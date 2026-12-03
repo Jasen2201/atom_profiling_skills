@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import atomprof
 import l1_timeline
 from atomprof import atom_root
 
@@ -103,9 +104,11 @@ def test_aggregated_split_and_verdict():
 def test_pd_split_and_verdict():
     e2e, verdict = l1_timeline.breakdown(make_report("pd", PD))
     assert e2e["ttft_ms"] == 300.0
-    assert e2e["ttft_split_ms"] == {"routing": 50.0, "prefill_queue": 30.0,
+    assert e2e["ttft_split_ms"] == {"routing": -20.0, "prefill_queue": 30.0,
                                     "prefill_forward": 100.0, "kv_transfer_wait": 40.0,
                                     "first_decode": 30.0}
+    chunked, _ = l1_timeline.breakdown(make_report("pd", PD), chunked=True)
+    assert chunked["ttft_split_ms"]["routing"] == 230.0
     assert verdict["verdict"] == "outside"
     assert verdict["itl_forward_share"] == pytest.approx(0.4)
     assert verdict["ttft_forward_share"] == pytest.approx(1 / 3)
@@ -171,3 +174,54 @@ def test_means_and_handoff_skip_points_before_the_phase(tmp_path):
     assert out["forward_verdict"]["ttft_forward_share"] == pytest.approx(0.6)
     assert out["l2_handoff"]["baseline_forward_ms"] == 8.0
     assert out["l2_handoff"]["step_regime"]["decode_batch_size"] == 16.0
+
+
+SKEW_NS = 5 * 10**9
+
+
+def skewed_inputs(tmp_path, aiperf_skew_ns=0, report_skew_ns=0):
+    """The fixture records and PD report as hosts skewed by these offsets would write them."""
+    records = copy.deepcopy(RECORDS)
+    for r in records:
+        r["metadata"]["request_start_ns"] += aiperf_skew_ns
+        r["metadata"]["request_end_ns"] += aiperf_skew_ns
+    report = make_report("pd", PD)
+    for p in report["panels"]:
+        for series in [p["series"]] + [b["series"] for b in p["instances"].values()]:
+            for pts in series.values():
+                for pt in pts:
+                    pt[0] += report_skew_ns / 1e9
+    aiperf, rd = tmp_path / "profile_export.jsonl", tmp_path / "report-data.json"
+    aiperf.write_text("".join(json.dumps(r) + "\n" for r in records))
+    rd.write_text(json.dumps(report))
+    return ["--aiperf", str(aiperf), "--report", str(rd), "--out", str(tmp_path / "a")]
+
+
+def timeline_events(tmp_path):
+    with gzip.open(tmp_path / "a" / "l1_timeline.json.gz", "rt") as f:
+        return json.load(f)["traceEvents"]
+
+
+def test_skew_of_the_aiperf_host_is_removed_from_every_span(tmp_path, fake_ssh):
+    fake_ssh(SKEW_NS)
+    offset = atomprof.clock_offset("decode-node")["offset_us"]
+    argv = skewed_inputs(tmp_path, aiperf_skew_ns=SKEW_NS)
+    assert l1_timeline.main(argv + ["--aiperf-offset-us", str(offset)]) == 0
+    truth = l1_timeline.build_timeline(copy.deepcopy(RECORDS), make_report("pd", PD))["traceEvents"]
+    spans = [e for e in timeline_events(tmp_path) if e.get("ph") == "X"]
+    true_spans = [e for e in truth if e.get("ph") == "X"]
+    assert len(spans) == len(true_spans) > len(RECORDS)
+    for got, want in zip(spans, true_spans):
+        assert (got["name"], got["ts"]) == (want["name"], pytest.approx(want["ts"], abs=1000))
+
+
+def test_skew_of_the_report_host_is_removed_from_every_point(tmp_path, fake_ssh):
+    fake_ssh(SKEW_NS)
+    offset = atomprof.clock_offset("prefill-node")["offset_us"]
+    argv = skewed_inputs(tmp_path, report_skew_ns=SKEW_NS)
+    assert l1_timeline.main(argv + ["--report-offset-us", str(offset)]) == 0
+    true_points = [e for e in l1_timeline.counter_events(make_report("pd", PD)) if e["ph"] == "C"]
+    counters = [e for e in timeline_events(tmp_path) if e.get("ph") == "C"]
+    assert len(counters) == len(true_points) > 0
+    for got, want in zip(counters, true_points):
+        assert (got["name"], got["ts"]) == (want["name"], pytest.approx(want["ts"], abs=1000))
