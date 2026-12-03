@@ -41,8 +41,10 @@ def server(tmp_path):
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    # lives until teardown: a loaded host can take minutes to import ATOM in l2_window.py,
+    # which reads this process's /proc entries before and after the window
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(120)", "atom.entrypoints.openai.api_server",
+        [sys.executable, "-c", "import signal; signal.pause()", "atom.entrypoints.openai.api_server",
          "--model", "/data/m", "-tp", "2", "--torch-profiler-dir", str(root), "--server-port", "1"],
         env={**os.environ, "ATOM_PROFILER_TIMEOUT": "3", "HF_TOKEN": "hf_secret"})
     srv.root, srv.pid = root, proc.pid
@@ -179,6 +181,7 @@ def test_remote_window_gathers_each_rank_under_the_host(server, fake_ssh, tmp_pa
     assert (server.run_dir / "inputs" / "decode-node" / "cmdline").exists()
     cap = window["capture"]
     assert (cap["host"], cap["server_pid"], window["tp"]) == ("decode-node", None, 2)
-    assert abs(cap["clock_offset"]["offset_us"] - skew / 1000) < 1000
+    offset = cap["clock_offset"]
+    assert abs(offset["offset_us"] - skew / 1000) <= offset["uncertainty_us"] + 1
     assert cap["server_env"]["HF_TOKEN"] == "<redacted>"
     assert cap["server_profiler_flags"] == {"ATOM_PROFILER_TIMEOUT": "30"}

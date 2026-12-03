@@ -5,7 +5,10 @@ import pytest
 # A stand-in for `ssh [options] host command...`: drops the options and the
 # host and runs the command locally. The clock-offset stamp loop's output gets
 # the skew in ns (argv[1]) added to each stamp; any other command's stdio
-# passes through unchanged, so rsync's protocol runs over it.
+# passes through unchanged, so rsync's protocol runs over it. Each stamp is
+# taken inside its round trip, whose length grows with host load, so a test
+# bounds the measured offset's error by `uncertainty_us` (half that trip), not
+# by a fixed tolerance.
 FAKE_SSH = """\
 import os, subprocess, sys
 skew, args = int(sys.argv[1]), sys.argv[2:]

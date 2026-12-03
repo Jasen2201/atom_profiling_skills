@@ -204,7 +204,8 @@ def timeline_events(tmp_path):
 
 def test_skew_of_the_aiperf_host_is_removed_from_every_span(tmp_path, fake_ssh):
     fake_ssh(SKEW_NS)
-    offset = atomprof.clock_offset("decode-node")["offset_us"]
+    row = atomprof.clock_offset("decode-node")
+    offset, tol = row["offset_us"], row["uncertainty_us"] + 1
     argv = skewed_inputs(tmp_path, aiperf_skew_ns=SKEW_NS)
     assert l1_timeline.main(argv + ["--aiperf-offset-us", str(offset)]) == 0
     truth = l1_timeline.build_timeline(copy.deepcopy(RECORDS), make_report("pd", PD))["traceEvents"]
@@ -212,19 +213,20 @@ def test_skew_of_the_aiperf_host_is_removed_from_every_span(tmp_path, fake_ssh):
     true_spans = [e for e in truth if e.get("ph") == "X"]
     assert len(spans) == len(true_spans) > len(RECORDS)
     for got, want in zip(spans, true_spans):
-        assert (got["name"], got["ts"]) == (want["name"], pytest.approx(want["ts"], abs=1000))
+        assert (got["name"], got["ts"]) == (want["name"], pytest.approx(want["ts"], abs=tol))
 
 
 def test_skew_of_the_report_host_is_removed_from_every_point(tmp_path, fake_ssh):
     fake_ssh(SKEW_NS)
-    offset = atomprof.clock_offset("prefill-node")["offset_us"]
+    row = atomprof.clock_offset("prefill-node")
+    offset, tol = row["offset_us"], row["uncertainty_us"] + 1
     argv = skewed_inputs(tmp_path, report_skew_ns=SKEW_NS)
     assert l1_timeline.main(argv + ["--report-offset-us", str(offset)]) == 0
     true_points = [e for e in l1_timeline.counter_events(make_report("pd", PD)) if e["ph"] == "C"]
     counters = [e for e in timeline_events(tmp_path) if e.get("ph") == "C"]
     assert len(counters) == len(true_points) > 0
     for got, want in zip(counters, true_points):
-        assert (got["name"], got["ts"]) == (want["name"], pytest.approx(want["ts"], abs=1000))
+        assert (got["name"], got["ts"]) == (want["name"], pytest.approx(want["ts"], abs=tol))
 
 
 DECODE_LOG = """[atom 20:07:01] [CONSUMER] req 53 has waited 30s for its producer ranks: 1 of 2
