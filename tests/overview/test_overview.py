@@ -170,6 +170,14 @@ def test_blocks_lacking_optional_keys_still_render(overview_runs, tmp_path):
     assert sum(k == "not_recorded" for k, _ in page.texts) > 20
 
 
+def test_the_rank_table_shows_the_recorded_mean_step(overview_runs, tmp_path):
+    generate(tmp_path / "o", pick(overview_runs, "l2a"))
+    html = (tmp_path / "o" / "overview.html").read_text()
+    # the rows' step_ms [19.0, 21.0] average to 20.0000; the block records 20.0003
+    assert html.count("<td>20.0003</td>") == 2
+    assert "<th>step_ms</th>" not in html
+
+
 def test_a_standalone_l3_shows_its_phase_totals(overview_runs, tmp_path):
     l3 = overview_runs["l3"][0]
     summary = {"phases": {"load_sum": {"total_ns": 38520.0}, "normalize_store": {"total_ns": 745840.0}}}

@@ -67,7 +67,8 @@ def _overview_blocks():
                       "inflation": 1.17, "l1_baseline_forward_ms": BASELINE},
           "rank_steps": [{"rank": f"rank_{r}", "steps": ["decode[bs=32]"] * 2, "step_ms": [19.0, 21.0],
                           "compute_ms": [18.0, 19.0], "collective_ms": [1.0, 1.5],
-                          "wait_ms": [0.0, 0.5], "straggler": False, "dummy_share": 0.0}
+                          "wait_ms": [0.0, 0.5], "mean_step_ms": 20.0003, "straggler": False,
+                          "dummy_share": 0.0}
                          for r in (0, 1)],
           "breakdown": {"rank": "rank_0", "categories": {"moe": 75.0, "gemm": 25.0},
                         "top_kernels": [{"name": "_moe_gemm_a16w4", "time_share": 0.72}],

@@ -110,7 +110,7 @@ TS_PANELS = (("decode_itl", "mean"), ("decode_batch_size", "mean"),
              *((f"{role}_{m}", "mean") for m in ("gpu_forward", "queue_time")
                for role in ("standalone", "prefill", "decode")),
              ("pd_kv_transfer", "mean"), ("decode_queues", "waiting_kv"), ("mesh_ttft", "mean"))
-STEP_COLS = ("rank", "steps", "step_ms", "compute_ms", "collective_ms", "wait_ms", "straggler",
+STEP_COLS = ("rank", "steps", "mean_step_ms", "compute_ms", "collective_ms", "wait_ms", "straggler",
              "dummy_share")
 DEPLOYMENT = {"l1": ("meta.model", "meta.instances"),  # from report-data.json
               "l2": ("capture.instance", "capture.host", "l3_handoff.tp"),
