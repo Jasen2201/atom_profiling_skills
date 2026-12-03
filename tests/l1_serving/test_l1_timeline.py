@@ -187,7 +187,7 @@ def skewed_inputs(tmp_path, aiperf_skew_ns=0, report_skew_ns=0):
         r["metadata"]["request_end_ns"] += aiperf_skew_ns
     report = make_report("pd", PD)
     for p in report["panels"]:
-        for _, series in l1_timeline.tracks(p):
+        for series in [p["series"]] + [b["series"] for b in p["instances"].values()]:
             for pts in series.values():
                 for pt in pts:
                     pt[0] += report_skew_ns / 1e9
