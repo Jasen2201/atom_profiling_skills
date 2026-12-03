@@ -110,7 +110,8 @@ Read the section of a format before reading a file in it.
      are null, `server_env` null unless the user gives it, and
      `server_profiler_flags` is `{"record_shapes": <input_dims>}`.
    - Inflation: the window's mean step time over L1's
-     `baseline_forward_ms`, into `inflation` and `l1_baseline_forward_ms`;
+     `baseline_forward_ms`, into `inflation` and `l1_baseline_forward_ms`
+     (the baseline copied unrounded);
      null without an L1 baseline. L1's baseline on an aggregated server
      mixes prefill and decode steps, so compare it with the mean over the
      same mix (every non-dummy step of rank 0), and give the per-kind means
@@ -154,4 +155,6 @@ Read the section of a format before reading a file in it.
    existing traces) and `viewers`: each rank's trace, open with Perfetto
    UI (<https://ui.perfetto.dev>), and `artifacts/l2_window.json`.
 9. **Check.** Run `python3 <repo>/tools/accept.py l2 <run_dir>` and fix
-   every line it prints before reporting.
+   every line it prints before reporting. When two or more layers have run
+   in this session, tell the user that `atom-profiling-overview` can put
+   them on one page.
