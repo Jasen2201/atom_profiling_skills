@@ -268,7 +268,10 @@ BROKEN_PAGES = [
     (page_edit('data-run="../atomprof_runs/l2-b"', 'data-run="../atomprof_runs/l2-c"'),
      'sections: missing <section data-run="../atomprof_runs/l2-b" data-layer="l2">'),
     (page_edit('data-result="partial"', 'data-result="one"'),
-     "same analysis: #same-analysis data-result ['one'], recomputed 'partial'"),
+     "same analysis: #same-analysis data-result ['one'], sentence ['result_partial'], recomputed 'partial'"),
+    (page_edit(f'data-t="result_partial">{overview.STRINGS["result_partial"]["zh"]}<',
+               f'data-t="result_one">{overview.STRINGS["result_one"]["zh"]}<'),
+     "same analysis: #same-analysis data-result ['partial'], sentence ['result_one'], recomputed 'partial'"),
     (page_edit('<html lang="zh"', '<html lang="en"'), "language: <html lang> 'en', inputs.json lang 'zh'"),
     (page_edit('data-t="summary">摘要<', 'data-t="summary">Summary<'),
      "language: not the 'zh' string: data-t 'summary' reads 'Summary'"),
@@ -290,6 +293,12 @@ BROKEN_PAGES = [
     *((page_edit("<h1", f'<a href="{href}">x</a><h1'), LOADS + f"<a href='{href}'>")
       for href in ("https://example.com/", "/etc/passwd", "//example.com/x", "javascript:x")),
     (in_svg('<circle href="../x"></circle>'), LOADS + "<circle href='../x'>"),
+    *((page_edit("</h1>", f"</h1>{markup}"), LOADS + refused) for markup, refused in [
+        ("<style/>body{background:url(https://example.com/a.png)}</style>", "<style/>"),
+        ("<!--><img src=https://example.com/a.png><!-- -->", "'<!--><img src=https://example.com/a.png>'"),
+        ("<![CDATA[><img src=https://example.com/a.png>]]>", "'<![CDATA[><img src=https://example.com/a'"),
+        ('<?xml-stylesheet href="https://example.com/a.css"?>', "'<?xml-stylesheet href=\"https://example.c'"),
+        ('<!DOCTYPE html SYSTEM "https://example.com/a.dtd">', "'<!DOCTYPE html SYSTEM \"https://example.c'")]),
 ]
 
 

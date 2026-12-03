@@ -260,6 +260,24 @@ class Page(HTMLParser):
         self._t = [a["data-t"], "", tag] if "data-t" in a else None
         self._in_style = tag == "style"
 
+    # A browser and html.parser can end these at different places; the generator writes none.
+    def handle_startendtag(self, tag, attrs):
+        self.refused.append(f"<{tag}/>")
+        super().handle_startendtag(tag, attrs)
+
+    def handle_decl(self, decl):
+        if decl != "DOCTYPE html":
+            self.refused.append(repr(f"<!{decl}"[:40]))
+
+    def handle_comment(self, data):
+        self.refused.append(repr(f"<!--{data}"[:40]))
+
+    def unknown_decl(self, data):
+        self.refused.append(repr(f"<![{data}"[:40]))
+
+    def handle_pi(self, data):
+        self.refused.append(repr(f"<?{data}"[:40]))
+
     def handle_endtag(self, tag):
         if self._t:  # so does another element's end tag
             if tag != self._t[2]:
@@ -325,9 +343,10 @@ def check_overview(out) -> list:
         except (OSError, ValueError) as e:
             fails.append(f"same analysis: cannot recompute: {e}")
         else:
-            if page.results != [result]:
+            sentences = [k for k, _ in page.texts if k.startswith("result_")]
+            if page.results != [result] or sentences != [f"result_{result}"]:
                 fails.append(f"same analysis: #same-analysis data-result {page.results}, "
-                             f"recomputed {result!r}")
+                             f"sentence {sentences}, recomputed {result!r}")
     if lang is not None:
         if page.lang != lang:
             fails.append(f"language: <html lang> {page.lang!r}, inputs.json lang {lang!r}")
