@@ -254,6 +254,9 @@ class Page(HTMLParser):
             self.sections.add((a["data-run"], a.get("data-layer")))
         if a.get("id") == "same-analysis":
             self.results.append(a.get("data-result"))
+        if self._t:  # a data-t element holds text only; a child element makes its text wrong
+            self._t[1] += f"<{tag}>"
+            self.texts.append(tuple(self._t))
         self._t = [a["data-t"], ""] if "data-t" in a else None
         self._in_style = tag == "style"
 
@@ -295,8 +298,11 @@ def check_overview(out) -> list:
     page = Page()
     try:
         page.feed((out / "overview.html").read_text(encoding="utf-8"))
+        page.close()
     except (OSError, ValueError) as e:
         return fails + [f"overview.html: {e}"]
+    if page.rawdata:  # an unclosed <style> or <script>: a browser still applies it
+        page.refused.append(f"unparsed at end of file {page.rawdata[:40]!r}")
     bad_style = sorted(set(page.style) - STYLE_CHARS)
     if page.refused or bad_style:
         fails.append("overview.html: may load a resource: "
