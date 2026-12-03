@@ -160,11 +160,12 @@ flowchart LR
 
 ```mermaid
 flowchart TD
+  SH[setup_sim_hosts.sh --container, once per container start] --> G
   G[rocm-smi: 4 idle GPUs] --> P[prefill server, TP2, kv_producer, D35]
   G --> D[decode server, TP2, kv_consumer, D35]
   P --> H{both answer /health?}
   D --> H
-  H -->|yes| CE[copy each server's /proc cmdline and environ into its log dir]
+  H -->|yes| CE[cat each server's /proc cmdline and environ into its log dir, owned by the alias user, mode 0600]
   CE --> R[atomesh 0.2.0 launch --pd-disaggregation]
   R --> C[collect_metrics.py --prefill --decode --mesh -- A3 aiperf command]
   C --> O[run dir: aiperf/ with logs/aiperf.log, metrics/report-data.json]
@@ -189,7 +190,7 @@ flowchart TD
   F --> K[clock_offset: this host 0, prefill-node, decode-node]
   F --> T[l1_timeline.py --decode-log --aiperf-log]
   K --> T
-  T --> S[TTFT split: routing = mesh - prefill - decode TTFT, KV wait, first decode]
+  T --> S[TTFT split, relay path: routing = mesh - prefill - decode TTFT, KV wait, first decode]
   T --> X[e2e.failures: kv_transfer, cancelled, empty_replies]
   T --> PI[per_instance: prefill and decode]
   S --> FD[findings.md: l1 block, l2_handoff.host decode-node]
@@ -400,7 +401,8 @@ deployment does not enable.
 
 **D15. TTFT split and forward verdict.** Per role and instance from
 report-data panels: routing = `mesh_ttft` minus `prefill_ttft` minus
-`decode_ttft` (PD only);
+`decode_ttft` (PD only), or `mesh_ttft` minus `decode_ttft` with
+`--chunked-transfer`;
 prefill queue = `<role>_queue_time`; prefill forward =
 `<role>_request_gpu_forward`; PD KV wait = `pd_kv_transfer`; first decode =
 `decode_ttft` minus the KV wait (PD only); ITL against `decode_batch_size`.
@@ -412,18 +414,36 @@ three ratios reported. Basis: code: `export_report.py: latency_panels_for`
 defines `api_ttft` for a standalone deployment and `mesh_ttft` otherwise;
 `export_report.py: panels_for` defines the role panels, with roles
 `("standalone",)` when aggregated; `atom/metrics/gpu.py: GPUForwardMetrics` keeps histograms
-only. Routing subtracts both roles' TTFT because ATOM's router sends the
-decode request only after prefill answers: code: ATOM
-`atom/mesh/src/core/placement/backend/atom.rs: inject_decode_fields` takes
-"metadata from the completed prefill response in execute_atom_relay";
-measured on four 1P1D runs of spike #46: `mesh_ttft` minus `prefill_ttft`
-gave 8.0-16.4 s, about each run's `decode_ttft`, so it reported the KV queue
-as routing, while subtracting `decode_ttft` too leaves -0.03 to 2.4 s.
-Means of separate histograms can leave a small negative routing figure; it is
-reported as computed. Rejected: a busy fraction from
+only. Routing subtracts both roles' TTFT on the relay path, where ATOM's
+router sends the decode request only after prefill answers: code: ATOM
+`atom/mesh/src/routers/http_pd_router.rs: dispatch_atom_relay_internal`
+awaits the prefill response and builds the decode request's
+`kv_transfer_params` from its body; measured on four 1P1D runs of spike #46:
+`mesh_ttft` minus `prefill_ttft` gave 8.0-16.4 s, about each run's
+`decode_ttft`, so it reported the KV queue as routing, while subtracting
+`decode_ttft` too leaves -0.03 to 2.4 s. When the prefill's Mooncake
+`--kv-transfer-config` sets `enable_chunked_transfer`, its
+`/kv_transfer_info` advertises `chunked_transfer`
+(`atom/entrypoints/openai/api_server.py: kv_transfer_info`), and the router
+hands every single-sequence request (`n` and `best_of` 1, as A3's are:
+`atom/mesh/src/core/placement/backend/atom.rs: can_chunk_request`) to
+`dispatch_atom_chunked_internal`, which sends prefill and decode together
+with `tokio::try_join!`. Decode's TTFT then spans prefill, whose KV it waits
+for (ATOM `recipes/pd_disaggregation_guide.md`, Chunked KV transfer), so
+routing is `mesh_ttft` minus `decode_ttft`, and prefill queue and forward
+overlap the KV wait instead of preceding decode. This path rests on code
+alone: D35's deployment takes the relay path, and no run here enables
+chunked transfer. The L1 skill passes
+`--chunked-transfer` when the prefill's `--kv-transfer-config` (its copied
+`cmdline`) or `GET /kv_transfer_info` shows it, and findings name the path
+used; no report-data series tells the two paths apart
+(`atom/metrics/exporter.py` has none). Means of separate histograms can leave a small negative routing
+figure; it is reported as computed. Rejected: a busy fraction from
 `rate(atom:gpu_forward_seconds_sum)`, which needs the live TSDB that D12 (1)
 no longer has; routing as `mesh_ttft` minus `prefill_ttft` alone, this
-decision before #44, which assumed both requests leave the router together.
+decision before #44, which assumed both requests leave the router together;
+routing null under chunked transfer, which needs the same flag and drops a
+figure the code supports.
 
 **D16. Anomaly windows.** `l1_timeline.py --anomalies` flags each 5 s report
 step where a TTFT, ITL or queue-time p90 exceeds twice that series' run
@@ -907,10 +927,18 @@ setsid python3 -m atom.entrypoints.openai_server --model /data/gpt-oss-120b -tp 
   > $D/log/server.log 2>&1 &
 ```
 
-Once both answer `/health`, the acceptor copies each server's
+Once both answer `/health`, the acceptor writes each server's
 `/proc/<pid>/cmdline` and `/proc/<pid>/environ` (the pid listening on its
-server port) into `$D/log/` as `cmdline` and `environ`, then starts the
-router:
+server port) into `$D/log/` and hands both copies to the user the role's ssh
+alias logs in as:
+
+```
+for f in cmdline environ; do cat /proc/<pid>/$f > $D/log/$f; done
+chown "$(ssh <role>-node id -u)" $D/log/cmdline $D/log/environ
+chmod 0600 $D/log/cmdline $D/log/environ
+```
+
+then starts the router:
 
 ```
 /workspace/.cache/atom-profiling/atomesh/src-b7b5ec3f2/atom/mesh/target/release/atomesh launch \
@@ -945,6 +973,12 @@ failed with "Cannot assign requested address" (measured).
 the setting with the fewest transfer failures, 2 of 26 runs. Over
 `ssh prefill-node` (the host user) the container's root server has another pid
 and its `/proc/<pid>/environ` is unreadable (measured), hence the copies.
+`cp` would keep `environ`'s mode 0400 and root owner, which the alias user
+cannot read; `cat`, `chown` and mode 0600 let that user read it, measured
+with `ssh decode-node wc -c` on such a copy, and keep the server's
+environment from other users. The ssh steps need the aliases in the
+container: `/workspace/.cache/atom-profiling/ssh/setup_sim_hosts.sh
+--container` once per container start (`.claude/agent-team.local.md`).
 Requirement #44 has the acceptor launch, not a skill; principle: No
 generality for speculative needs. Rejected: `pd_server_atom.sh` itself, a
 CI driver that also runs its own benchmark and evaluation; a launch script in
@@ -995,10 +1029,12 @@ observes successful loads only, so no Prometheus series counts failures;
 AIPerf 0.8.0 `aiperf/timing/phase/runner.py: _format_phase_complete` writes
 the cancelled count; ATOM's console log format stamps `%H:%M:%S` only
 (`atom/utils/__init__.py`), with no date or zone to place a line in the
-run. Measured on spike #46's recorded runs: run 1 at `176bafb` gives 2 KV
-transfer failures, 15 cancelled, 0 empty; run 2, 0, 32 and 0; its
+run. Measured on spike #46's recorded runs, under `agent_scratch/46/` in
+the main checkout (git-ignored): `r7/block128-timeout120.1` gives 2 KV
+transfer failures, 15 cancelled, 0 empty; `r7/block128-timeout120.2`, 0, 32
+and 0; its
 `profile_export.jsonl` holds 8 warmup and 48 profiling records, so a
-cancelled request leaves no record; the baseline run gives 19, 12 and 7, its
+cancelled request leaves no record; `out/baseline.0` gives 19, 12 and 7, its
 19 failures surfacing as the 7 empty replies and the 12 cancellations; every
 AIPerf error in the spike's runs is an `InvalidInferenceResultError`.
 Rejected: the prefill log's `[PRODUCER] transfer failed` lines, which miss a
@@ -1221,10 +1257,10 @@ change.
 | `skills/l3-kernel-pipeline/` SKILL.md body, `recipes.md`, `l3_one_step.py`, `l3_att_summary.py`; `tests/l3_kernel_pipeline/` | D22-D30, D32 | T5 |
 | `shared/atomprof.py` `SSH`, `clock_offset`; `shared/conventions.md` Clocks | D9, D40 | T6 |
 | `tests/shared/test_atomprof.py` | fake ssh; offset and warning under injected skew; the `_round_trip` tests move to the fake | T6 |
-| `skills/l1-serving/l1_timeline.py` | D15 routing, D37 `--decode-log`, `--aiperf-log`, D38 offsets | T7 |
+| `skills/l1-serving/l1_timeline.py` | D15 routing and `--chunked-transfer`, D37 `--decode-log`, `--aiperf-log`, D38 offsets | T7 |
 | `shared/atomprof.py` `REQUIRED["l1"]`; `shared/conventions.md` ATOM files read | `e2e.failures` (D37); `mooncake_connector.py` and AIPerf's log line with fallbacks | T7 |
-| `skills/l1-serving/` SKILL.md, `recipes.md` | D36, D37: hosts, the decode log, AIPerf's artifact directory, the counts in findings | T7 |
-| `tests/l1_serving/`, `tests/tools/`, `tests/shared/` | counts on synthetic logs and records; two-host merge under `-k skew`; findings fixtures gain `e2e.failures`; the PD split test's routing follows D15 | T7 |
+| `skills/l1-serving/` SKILL.md, `recipes.md` | D15, D36, D37: hosts, the decode log, AIPerf's artifact directory, the counts in findings, the chunked-transfer check | T7 |
+| `tests/l1_serving/`, `tests/tools/`, `tests/shared/` | counts on synthetic logs and records; two-host merge under `-k skew`; findings fixtures gain `e2e.failures`; the PD split test's routing follows D15 on both paths | T7 |
 | `skills/l2-forward-step/l2_window.py`, SKILL.md, `recipes.md`; `shared/atomprof.py` `REQUIRED["l2"]` | D39 | T8 |
 | `tests/l2_forward_step/test_l2_window.py`, `tests/tools/` | remote window through the fake ssh against the stub server; findings fixtures gain `capture.host` | T8 |
 
@@ -1238,8 +1274,8 @@ change.
 | T4 mono converter | T1 | A7: `pytest tests -q -k mono` selects and passes | 90 | 70 |
 | T5 L3 | T3 (A4's handoff), T4 | A5 and A6: `accept.py l3` exits 0 on both run dirs | 550 | 200 |
 | T6 clock offsets | none | `pytest tests -q -k skew` selects the offset tests and passes; `clock_offset("decode-node")` on node-39 within 1 ms of 0, no warning | 50 | 60 |
-| T7 L1 on PD | T6 | B1 and B2 on the D35 deployment: `accept.py l1` exits 0, the findings show both instances, a KV wait, offsets for `prefill-node` and `decode-node`, and the counts; on spike #46's run 1 at `176bafb`, counts 2, 15 and 0; B4 | 120 | 100 |
-| T8 remote L2 window ([#37](https://github.com/jgong5/atom_profiling_skills/issues/37)) | T6 | B3: `accept.py l2` exits 0 for a decode and a prefill window, each `capture.host` its alias | 130 | 90 |
+| T7 L1 on PD | T6 | B1 and B2 on the D35 deployment: `accept.py l1` exits 0, the findings show both instances, a KV wait, offsets for `prefill-node` and `decode-node`, and the counts; on spike #46's `agent_scratch/46/r7/block128-timeout120.1` in the main checkout (git-ignored; `decode.log`, `aiperf/logs/aiperf.log`, `aiperf/profile_export.jsonl`), counts 2, 15 and 0; B4 | 120 | 100 |
+| T8 remote L2 window ([#37](https://github.com/jgong5/atom_profiling_skills/issues/37)) | T6 | B3: `accept.py l2` exits 0 for a decode and a prefill window, each `capture.host` its alias; the PR records how many runs each took (D41) | 130 | 90 |
 
 **Acceptance trace.**
 
