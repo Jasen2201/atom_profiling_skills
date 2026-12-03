@@ -20,7 +20,8 @@ run summary).
   `full_decode_duration` (ms), `request_latency` (ms),
   `input_sequence_length` and `output_sequence_length` (tokens),
   `http_req_waiting` and `http_req_sending` (ms).
-- `error`: null, or the failure; a failed request still has its times.
+- `error`: null, or the failure as `{type, message, cause_chain}`; a
+  failed request still has its times.
 
 To find the requests inside a window `[start_us, end_us]`, compare
 `request_start_ns / 1000` and `request_end_ns / 1000` with it.
@@ -76,6 +77,30 @@ prefill's `--kv-transfer-config` JSON (its `cmdline`, NUL-separated as in
 true`, or when `curl -s <prefill>/kv_transfer_info` returns a
 `chunked_transfer` key (ATOM `atom/entrypoints/openai/api_server.py:
 kv_transfer_info`). Otherwise the router takes the relay path.
+
+## Failure counts
+
+`l1_timeline.py` reads these lines; the ATOM and AIPerf code that writes
+them is listed in `shared/conventions.md` (Locating ATOM).
+
+- Decode server log (the console output of `atom.entrypoints.openai_server`,
+  as the launch redirected it): a failed KV receive logs `[CONSUMER] req
+  <id> failed; ...` and, once the failure is reported, `[CONSUMER] Producer
+  reported transfer failure for req <id>`. Each TP rank logs its own copy,
+  so one request can appear several times; count distinct ids per log. Ids
+  belong to the decode server, so two servers can reuse one. Lines are
+  stamped `%H:%M:%S` with no date or zone, so they cannot be placed in a
+  run: the whole log is counted. The prefill's `[PRODUCER] transfer failed`
+  lines are not read: they miss a failure the consumer declares after its
+  producer goes silent.
+- AIPerf `logs/aiperf.log`: at the end of each phase, `Phase <phase>
+  complete | completed=<n>, cancelled=<n>, errors=<n> | ...`, numbers
+  with thousands separators. A `Phase <phase> timed out ... cancelled=0`
+  warning comes before it when the grace period expires; its count is not
+  the phase's. A cancelled request leaves no record in
+  `profile_export.jsonl`.
+- AIPerf records: an empty reply is a record whose `error.type` is
+  `InvalidInferenceResultError`; it keeps its times.
 
 ## OpenTelemetry spans (OTLP JSON)
 

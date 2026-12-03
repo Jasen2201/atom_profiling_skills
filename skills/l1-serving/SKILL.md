@@ -23,9 +23,17 @@ scrapes `/metrics`, and only after the user agrees.
 Ask for whatever the user or the task has not named:
 
 - the deployment: aggregated (one server, role `standalone`) or PD
-  (prefill, decode and the mesh router), and each server's address;
-- AIPerf's `profile_export.jsonl` from the run to explain (in AIPerf's
-  `--output-artifact-dir`);
+  (prefill, decode and the mesh router), and each server's address and the
+  ssh host it runs on (default this host);
+- AIPerf's artifact directory (`--output-artifact-dir`) from the run to
+  explain: its `profile_export.jsonl` and `logs/aiperf.log`;
+- under PD, each decode server's console log, and the prefill server's
+  command line as a NUL-separated copy of its `/proc/<pid>/cmdline`, each
+  as a path on that server's host. A server writes one log for its whole
+  life and L1 counts every KV transfer failure in it, so the log must cover
+  the run alone: the run is the first load since the decode server started.
+  When it was not, the count includes earlier loads; say so in the
+  findings, or ask the user to relaunch the deployment and rerun the load;
 - the Prometheus source: a collector `--output` directory holding
   `report-data.json`, a running Prometheus URL, or neither;
 - an OpenTelemetry OTLP JSON export, when the deployment sends spans;
@@ -39,10 +47,13 @@ Read the section of a format before reading a file in it.
 1. **Run directory.** Create `<run_dir>` with `inputs/` and `artifacts/`
    as the conventions say (`l1-<UTC stamp>` by default).
 2. **Fetch and clocks.** Copy or fetch every input with
-   `fetch([...], <run_dir>)` from `<repo>/shared/atomprof.py`. Record
-   `clock_offset(<host>)` for this host and for every host an input came
-   from, in `clock_offsets`; repeat any `warning` in the prose. If `fetch`
-   raises, list its `scp` commands for the user and stop.
+   `fetch([...], <run_dir>)` from `<repo>/shared/atomprof.py`: a local
+   path, or `<host>:<path>` for one on another host, which lands under
+   `inputs/<host>/`. Under PD that includes each decode server's log and the
+   prefill's command line from their hosts. Record `clock_offset(<host>)`
+   for this host, for each instance's host and for every host an input came
+   from, each host once, in `clock_offsets`; repeat any `warning` in the
+   prose. If `fetch` raises, list its `scp` commands for the user and stop.
 3. **report-data.json.** One of, in this order:
    1. the collector's output: `<output>/report-data.json`;
    2. a running Prometheus: run ATOM's
@@ -73,7 +84,10 @@ Read the section of a format before reading a file in it.
    loads, so both sit on this host's clock. Under PD, pass
    `--chunked-transfer` when the prefill uses Mooncake chunked transfer,
    which its command line or `GET /kv_transfer_info` shows (`<recipes>`,
-   PD transfer path). It loads ATOM's
+   PD transfer path), and `--decode-log <run_dir>/inputs/<host>/server.log`
+   once per decode server. Pass
+   `--aiperf-log <run_dir>/inputs/.../logs/aiperf.log` whenever AIPerf's
+   log is at hand. It loads ATOM's
    `aiperf_to_chrome_trace.py: build_trace`, moves its timestamps to
    Unix-epoch microseconds, adds one counter track per report-data panel
    and instance, and writes
@@ -101,6 +115,15 @@ Read the section of a format before reading a file in it.
      over every report point;
      `e2e.per_instance`: each instance's millisecond panels, to compare
      instances of one role.
+   - `e2e.failures`: `kv_transfer`, the requests whose KV transfer failed
+     on a decode server (null when aggregated or with no decode log);
+     `cancelled`, the requests AIPerf cancelled at the phase's end, which
+     leave no record (null with no AIPerf log); `empty_replies`, the
+     phase's records AIPerf failed as `InvalidInferenceResultError`
+     (`<recipes>`, Failure counts). The three overlap: a failed transfer
+     reaches AIPerf as an empty reply or a cancellation, and ATOM also ends
+     some replies with no text. Nonzero counts are findings, not a reason
+     to stop.
    - `forward_verdict`: `itl_forward_share` (GPU forward step over ITL),
      `ttft_forward_share` (prefill GPU forward over TTFT) and
      `ttft_queue_share` (queue over TTFT); `inside` when the forward is
@@ -124,12 +147,14 @@ Read the section of a format before reading a file in it.
 6. **Findings.** Write `<run_dir>/findings.md` in the user's language:
    where serving time goes, the TTFT split and, under PD, which transfer
    path (relay or chunked) it assumed and how that was established, ITL
-   against batch size, throughput, each anomaly window and what explains
-   it, the verdict and what it means for the next step, clocks, and how to
-   open the timeline. End with the json block: `"layer": "l1"`, `inputs` (the
-   paths under `inputs/`), `clock_offsets`, `intrusions`, and from
-   `l1_breakdown.json` `timeline`, `e2e`, `forward_verdict`, `anomalies`,
-   `l2_handoff` and `viewers`. Add `artifacts/report.html` to `viewers`
-   (open with a browser) when ATOM wrote one.
+   against batch size, throughput, the failure counts and how they
+   overlap, each anomaly window and what explains it, the verdict and what
+   it means for the next step, clocks, and how to open the timeline. End
+   with the json block: `"layer": "l1"`, `inputs` (the paths under
+   `inputs/`), `clock_offsets`, `intrusions`, and from `l1_breakdown.json`
+   `timeline`, `e2e`, `forward_verdict`, `anomalies`, `l2_handoff` and
+   `viewers`. Under PD add `host` to `l2_handoff`: the ssh host of its
+   instance, where L2 opens its window. Add `artifacts/report.html` to
+   `viewers` (open with a browser) when ATOM wrote one.
 7. **Check.** Run `python3 <repo>/tools/accept.py l1 <run_dir>` and fix
    every line it prints before reporting.

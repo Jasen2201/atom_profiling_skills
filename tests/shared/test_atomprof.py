@@ -18,6 +18,7 @@ GOOD = {
                               "kv_transfer_wait": None, "first_decode": None},
             "itl_vs_batch": [{"batch": 8, "itl_ms": 12.0}],
             "throughput": {"output_tok_s": 900.0},
+            "failures": {"kv_transfer": None, "cancelled": 0, "empty_replies": 0},
         },
         "anomalies": [{"start_us": 1.7e15, "end_us": 1.7e15 + 5e6, "role": "standalone",
                        "instance": "127.0.0.1:8000", "series": "api_ttft", "regime": "bs 64"}],
@@ -179,6 +180,9 @@ def _broken(layer, edit):
 @pytest.mark.parametrize("block, lines", [
     (_broken("l1", lambda b: b["e2e"]["ttft_split_ms"].pop("routing")),
      ["e2e.ttft_split_ms.routing: missing"]),
+    (_broken("l1", lambda b: b["e2e"].pop("failures")), ["e2e.failures: missing"]),
+    (_broken("l1", lambda b: b["e2e"]["failures"].update(cancelled="15")),
+     ["e2e.failures.cancelled: str, expected int or null"]),
     (_broken("l1", lambda b: b["forward_verdict"].update(verdict="maybe")),
      ["forward_verdict.verdict: 'maybe' is not one of ['inside', 'outside']"]),
     (_broken("l1", lambda b: b.update(timeline=None, viewers={})),

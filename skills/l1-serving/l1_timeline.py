@@ -3,7 +3,8 @@
 
     l1_timeline.py --aiperf profile_export.jsonl --report report-data.json \\
         --out <run_dir>/artifacts [--anomalies] [--phase profiling] \\
-        [--aiperf-offset-us X] [--report-offset-us Y] [--chunked-transfer]
+        [--aiperf-offset-us X] [--report-offset-us Y] [--chunked-transfer] \\
+        [--decode-log server.log ...] [--aiperf-log aiperf/logs/aiperf.log]
 
 Writes `<out>/l1_timeline.json.gz`: ATOM's AIPerf Chrome trace with every
 `ts` moved to Unix-epoch microseconds, plus one counter track per
@@ -11,8 +12,10 @@ report-data panel and instance. Writes `<out>/l1_breakdown.json` and prints
 it: the TTFT split, ITL against decode batch size, throughput, the
 inside/outside-forward verdict, per-instance means, a suggested L2 handoff,
 and with `--anomalies` the anomaly windows. Means and the handoff cover only
-the report points whose rate window lies inside the AIPerf phase. Its keys are named as in the
-L1 findings block.
+the report points whose rate window lies inside the AIPerf phase. `e2e.failures`
+counts failed KV transfers from the decode servers' logs, requests AIPerf
+cancelled from its log, and empty replies from its records; a count whose
+input was not given is null. Its keys are named as in the L1 findings block.
 
 Each offset is the `offset_us` that `clock_offset` recorded for the host the
 input came from; it is subtracted from every time of that input as it loads,
@@ -24,6 +27,7 @@ import functools
 import gzip
 import importlib.util
 import json
+import re
 import statistics
 import sys
 from collections import defaultdict
@@ -35,6 +39,11 @@ from atomprof import atom_root  # noqa: E402
 COUNTER_PID = 2
 ANOMALY_FACTOR = 2.0
 L2_WINDOW_S = 4
+# Mooncake consumer lines for a failed KV receive, logged once per TP rank.
+KV_FAILED = re.compile(r"\[CONSUMER\] (?:req (\S+) failed;"
+                       r"|Producer reported transfer failure for req (\S+))")
+# AIPerf's end-of-phase notice; counts carry thousands separators.
+PHASE_DONE = re.compile(r"Phase (\S+) complete \| completed=[\d,]+, cancelled=([\d,]+)")
 
 
 @functools.cache
@@ -173,6 +182,40 @@ def throughput(records, phase="profiling"):
             "output_tok_per_s": tokens["output_sequence_length"] / span_s}
 
 
+def failures(records, pd, decode_logs=(), aiperf_log=None, phase="profiling"):
+    """KV transfer failures, cancelled requests and empty replies, each an int or None.
+
+    `kv_transfer` is the distinct request ids of the failure lines of each
+    decode log, summed over logs (a request reaches one decode server); None
+    when aggregated or with no decode log. `cancelled` sums the phase's
+    `Phase <phase> complete` lines of the AIPerf log; None with no log.
+    `empty_replies` counts the phase's records AIPerf failed with
+    `InvalidInferenceResultError`.
+    """
+    kv = None
+    if pd and decode_logs:
+        kv = 0
+        for path in decode_logs:
+            ids = set()
+            with open(path, errors="replace") as f:
+                for line in f:
+                    m = KV_FAILED.search(line)
+                    if m:
+                        ids.add(m[1] or m[2])
+            kv += len(ids)
+    cancelled = None
+    if aiperf_log:
+        text = Path(aiperf_log).read_text(errors="replace")
+        done = [int(c.replace(",", "")) for p, c in PHASE_DONE.findall(text) if phase in (None, p)]
+        if not done:
+            raise ValueError(f"{aiperf_log}: no `Phase {phase or '<phase>'} complete` line; "
+                             f"the AIPerf run did not finish that phase")
+        cancelled = sum(done)
+    empty = sum(1 for r in phase_rows(records, phase)
+                if (r.get("error") or {}).get("type") == "InvalidInferenceResultError")
+    return {"kv_transfer": kv, "cancelled": cancelled, "empty_replies": empty}
+
+
 def roles(panels):
     """(prefill role, decode role, PD?) of a report: `api_ttft` exists only when aggregated."""
     if "api_ttft" in panels:
@@ -308,6 +351,9 @@ def main(argv=None):
                     help="clock offset of the Prometheus host (clock_offset's offset_us)")
     ap.add_argument("--chunked-transfer", action="store_true",
                     help="PD prefill uses Mooncake chunked transfer: routing excludes prefill TTFT")
+    ap.add_argument("--decode-log", type=Path, action="append", default=[],
+                    help="a PD decode server's log covering this run alone (repeatable)")
+    ap.add_argument("--aiperf-log", type=Path, help="AIPerf's <artifact dir>/logs/aiperf.log")
     args = ap.parse_args(argv)
     phase = None if args.phase == "all" else args.phase
 
@@ -322,6 +368,8 @@ def main(argv=None):
     e2e, verdict = breakdown(report, span, args.chunked_transfer)
     e2e["means_window_s"] = span and list(span)
     e2e["throughput"] = throughput(records, phase)
+    pd = roles({p["id"] for p in report["panels"]})[2]
+    e2e["failures"] = failures(records, pd, args.decode_log, args.aiperf_log, phase)
     rel = f"{args.out.name}/{timeline.name}"
     out = {"timeline": rel, "e2e": e2e, "forward_verdict": verdict,
            "l2_handoff": l2_handoff(report, span),

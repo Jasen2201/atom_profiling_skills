@@ -225,3 +225,64 @@ def test_skew_of_the_report_host_is_removed_from_every_point(tmp_path, fake_ssh)
     assert len(counters) == len(true_points) > 0
     for got, want in zip(counters, true_points):
         assert (got["name"], got["ts"]) == (want["name"], pytest.approx(want["ts"], abs=1000))
+
+
+DECODE_LOG = """[atom 20:07:01] [CONSUMER] req 53 has waited 30s for its producer ranks: 1 of 2
+[atom 20:08:06] [CONSUMER] req 55 failed; its pages stay held 60s before the failure is reported
+[atom 20:08:06] [CONSUMER] req 55 failed; its pages stay held 60s before the failure is reported
+[atom 20:08:06] [CONSUMER] req 54 failed; its pages stay held 60s before the failure is reported
+[atom 20:09:06] [CONSUMER] Producer reported transfer failure for req 55
+[atom 20:09:09] [CONSUMER] Producer reported transfer failure for req 57
+"""
+# A second decode server reuses id 55 for another request.
+DECODE_LOG2 = "[atom 20:08:07] [CONSUMER] Producer reported transfer failure for req 55\n"
+AIPERF_LOG = """2026-12-02 20:05:08.700 - PhaseRunner - NOTICE - Phase warmup complete | completed=8, cancelled=2, errors=0 | elapsed=9.00s
+2026-12-02 20:08:08.752 - PhaseRunner - WARNING - Phase profiling timed out, cancelling all credits. Stats: sent=1,300, completed=66, cancelled=0, in_flight=1,234
+2026-12-02 20:08:08.754 - PhaseRunner - NOTICE - Phase profiling complete | completed=66, cancelled=1,234, errors=0 | sessions: completed=66, cancelled=1,234 | elapsed=180.00s
+"""
+
+
+def failure_run(tmp_path, deployment, logs):
+    """main on PD or aggregated inputs with one empty reply per phase; the run dir and e2e."""
+    records = copy.deepcopy(RECORDS)
+    empty = {"type": "InvalidInferenceResultError", "message": "no content"}
+    records[0]["error"] = records[1]["error"] = empty
+    run = tmp_path / "run"
+    (run / "inputs").mkdir(parents=True)
+    aiperf, rd = run / "inputs" / "profile_export.jsonl", run / "inputs" / "report-data.json"
+    aiperf.write_text("".join(json.dumps(r) + "\n" for r in records))
+    rd.write_text(json.dumps(make_report(deployment, PD if deployment == "pd" else AGG)))
+    argv = ["--aiperf", str(aiperf), "--report", str(rd), "--out", str(run / "artifacts"),
+            "--anomalies"]
+    for flag, name, text in logs:
+        (run / "inputs" / name).write_text(text)
+        argv += [flag, str(run / "inputs" / name)]
+    assert l1_timeline.main(argv) == 0
+    return run, json.loads((run / "artifacts" / "l1_breakdown.json").read_text())
+
+
+def test_failures_count_distinct_kv_ids_per_log_and_the_phase_cancellations(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+    import accept
+
+    run, out = failure_run(tmp_path, "pd", [("--decode-log", "decode.log", DECODE_LOG),
+                                            ("--decode-log", "decode2.log", DECODE_LOG2),
+                                            ("--aiperf-log", "aiperf.log", AIPERF_LOG)])
+    assert out["e2e"]["failures"] == {"kv_transfer": 4, "cancelled": 1234, "empty_replies": 1}
+    block = {"layer": "l1", "inputs": ["inputs/profile_export.jsonl"], "clock_offsets": [
+        {"host": "node-39", "offset_us": 0.0, "uncertainty_us": 0.0, "method": "local"}],
+        "intrusions": [], **out}
+    (run / "findings.md").write_text(f"# L1\n\n```json\n{json.dumps(block)}\n```\n")
+    assert accept.check("l1", run) == []
+
+
+def test_failures_are_null_without_their_log_and_kv_null_when_aggregated(tmp_path):
+    _, out = failure_run(tmp_path / "pd", "pd", [])
+    assert out["e2e"]["failures"] == {"kv_transfer": None, "cancelled": None, "empty_replies": 1}
+    _, out = failure_run(tmp_path / "agg", "standalone", [("--decode-log", "d.log", DECODE_LOG)])
+    assert out["e2e"]["failures"]["kv_transfer"] is None
+
+
+def test_an_aiperf_log_without_the_phase_complete_line_fails(tmp_path):
+    with pytest.raises(ValueError, match="no `Phase profiling complete` line"):
+        failure_run(tmp_path, "pd", [("--aiperf-log", "aiperf.log", AIPERF_LOG.splitlines()[0])])
