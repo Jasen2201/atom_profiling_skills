@@ -1205,8 +1205,10 @@ other than l1, l2, l3 stops the generator with one line per run. It writes
 `<out>/overview.html` and `<out>/inputs.json`, `{"lang": ..., "runs":
 [...]}` with each run's path relative to `<out>`, and links every file it
 names relative to `<out>`. Runs are ordered by layer, then path. The page
-holds no clock time, random id or absolute path, and numbers have fixed
-precision, so the same runs give the same bytes in any argument order.
+holds no generation time, random id or path of the generating host; values
+the runs recorded, such as `meta.model` or an anomaly's times, appear as
+recorded. Numbers have fixed precision, so the same runs give the same
+bytes in any argument order.
 The SKILL.md passes `--out ./atomprof_runs/overview-<UTC stamp>/` (D5's
 naming). Basis: the owner's build decisions on #62 (a deterministic
 generator, `--lang`, `inputs.json`); #61 Goal 5; code:
@@ -1256,7 +1258,7 @@ confidence (see below).
 |---|---|
 | Summary | each run: layer, relative link, deployment (L1: `report-data.json` `meta.model` and `meta.instances`; L2: `capture.instance`, `capture.host`, `l3_handoff.tp`; L3: `run.venue`, `run.arch`); the verdicts in layer order (`forward_verdict.verdict`, `kernel_verdict`, `verdict.class`); D45's result and pairs; every run's `intrusions` |
 | L1 | TTFT split (`e2e.ttft_split_ms`) as a stacked bar; ITL against batch size (`e2e.itl_vs_batch`); `e2e.throughput` and `e2e.failures`; `e2e.per_instance`; `anomalies`; `clock_offsets`; the time series (D47) |
-| L2 | per rank: mean step, compute, collective and wait, straggler, dummy share (`rank_steps`); `breakdown.categories` as shares with `launch_gap_share`; `breakdown.top_kernels`; `capture.inflation`; `l3_handoff` |
+| L2 | per rank: mean step, compute, collective and wait, straggler, dummy share (`rank_steps`); `breakdown.categories` shares as bars, with `launch_gap_share`; `breakdown.top_kernels`; `capture.inflation`; `l3_handoff` |
 | L3 | `run.consistency`, `run.perturbation`; `pipeline.att.stall_share` as bars; `pipeline.att.hotspots`; `pipeline.counters`; `pipeline.roofline`; `verdict.evidence`, `directions`; standalone: phase totals from `pipeline.ktrace_summary`, as bars |
 | Every run | the findings prose, verbatim in `<pre>` inside a closed `<details>`; `viewers` as relative links with `open_with` |
 
@@ -1304,10 +1306,14 @@ directory has none; the usage line lists `overview` beside the layers.
 
 1. `inputs.json` parses, and each run it names is a directory with a
    findings.md;
-2. `overview.html` exists and loads nothing: no `src`, `srcset`, `poster`
-   or `data` attribute, no `<link>`, `<iframe>`, `<object>` or `<embed>`,
-   no `url(` or `@import` in CSS, so neither an http or https resource nor
-   a second file;
+2. `overview.html` exists and loads nothing: every element is one the
+   generator writes and every attribute one it writes, both allowlists in
+   `accept.py` (the SVG elements are shapes, `<text>` and `<title>`; no
+   `<image>`, `<use>`, `<feImage>` or `<foreignObject>`; no `style` or
+   `on*` attribute); `href` appears only on `<a>`, as a relative path with
+   no scheme and no leading `/`; the `<style>` text holds no `url(` or
+   `@import`. So neither an http or https resource nor a second file
+   loads;
 3. a `<section data-run="<path>" data-layer="<layer>">` per run in
    `inputs.json`;
 4. the `data-result` of `#same-analysis` equals D45's result recomputed
@@ -1323,6 +1329,11 @@ recomputation shows; code: `accept.py: main` dispatches on the first
 argument, `accept.py: check` reads and validates the findings block before
 any `CHECKS` entry, and the module imports `atomprof` by path. Rejected: an
 entry in `CHECKS`, which `check` never reaches without a findings.md;
+a list of refused attributes and elements, which misses SVG's `href` and
+`xlink:href` on `<image>`, `<use>` and `<feImage>` (principle: Make
+illegal states unrepresentable; fail fast, whose inputs pass a list of
+what is read); taking the allowlists from `overview.py`, where a
+generator change would widen its own check;
 checking only that
 a result is present, which passes a page calling mismatched runs one
 analysis; scanning the text for `http`, which trips on prose and on
@@ -1355,8 +1366,9 @@ covers: a Chinese and an English page (`lang`, `data-t` text); a layer with
 two runs; a mismatched choice; a null baseline giving `partial`; equal bytes
 for the runs in two orders; a block lacking optional keys still renders.
 `tests/tools/test_accept.py` gains a generated page that passes and one
-broken page per D49 check. Basis: #61 A2; D34. Rejected: fixtures copied
-from the acceptance runs, megabytes of traces for fields a few lines hold.
+broken page per D49 check, check 2's by an inline SVG
+`<image href="https://...">`. Basis: #61 A2; D34. Rejected: fixtures
+copied from the acceptance runs, megabytes of traces for fields a few lines hold.
 
 ### Checker, tests, gate
 
