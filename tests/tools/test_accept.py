@@ -299,6 +299,8 @@ BROKEN_PAGES = [
         ("<![CDATA[><img src=https://example.com/a.png>]]>", "'<![CDATA[><img src=https://example.com/a'"),
         ('<?xml-stylesheet href="https://example.com/a.css"?>', "'<?xml-stylesheet href=\"https://example.c'"),
         ('<!DOCTYPE html SYSTEM "https://example.com/a.dtd">', "'<!DOCTYPE html SYSTEM \"https://example.c'")]),
+    (page_edit("</h1>", "</h1><![foo[ x ]]>"),
+     "overview.html: unknown status keyword 'foo' in marked section"),
 ]
 
 

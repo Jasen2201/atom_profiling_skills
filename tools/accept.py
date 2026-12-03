@@ -323,7 +323,7 @@ def check_overview(out) -> list:
     try:
         page.feed((out / "overview.html").read_text(encoding="utf-8"))
         page.close()
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, AssertionError) as e:  # AssertionError: a <![ html.parser cannot name
         return fails + [f"overview.html: {e}"]
     if page.rawdata:  # an unclosed <style> or <script>: a browser still applies it
         page.refused.append(f"unparsed at end of file {page.rawdata[:40]!r}")
