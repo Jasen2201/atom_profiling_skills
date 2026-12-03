@@ -298,7 +298,9 @@ BROKEN_PAGES = [
         ("<!--><img src=https://example.com/a.png><!-- -->", "'<!--><img src=https://example.com/a.png>'"),
         ("<![CDATA[><img src=https://example.com/a.png>]]>", "'<![CDATA[><img src=https://example.com/a'"),
         ('<?xml-stylesheet href="https://example.com/a.css"?>', "'<?xml-stylesheet href=\"https://example.c'"),
-        ('<!DOCTYPE html SYSTEM "https://example.com/a.dtd">', "'<!DOCTYPE html SYSTEM \"https://example.c'")]),
+        ('<!DOCTYPE html SYSTEM "https://example.com/a.dtd">', "'<!DOCTYPE html SYSTEM \"https://example.c'"),
+        ("<style></ style>{}body{background:url(https://example.com/a.png)}</style>",
+         "'</ style>{}body{background:url(https://e'")]),
     (page_edit("</h1>", "</h1><![foo[ x ]]>"),
      "overview.html: unknown status keyword 'foo' in marked section"),
 ]

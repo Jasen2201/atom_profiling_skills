@@ -1319,11 +1319,12 @@ directory has none; the usage line lists `overview` beside the layers.
    `@` or `(`, and the generator writes colours in hex. Without `(` no CSS
    function such as `url()` or `image-set()` exists, without `@` no
    `@import`, and without a backslash no escape spells either. The page
-   holds no self-closed tag, comment, CDATA section, processing instruction
-   or declaration but `<!DOCTYPE html>`: the generator writes none, and a
-   browser can end each at a different place than `html.parser`, so markup
-   the parser counts as inside one can load in the browser. So neither an http
-   or https resource nor a second file loads;
+   holds no self-closed tag, comment, CDATA section, processing instruction,
+   declaration but `<!DOCTYPE html>`, or end tag but `</name>` with a
+   lowercase name: the generator writes none, and a browser can end each at
+   a different place than `html.parser`, so markup the parser counts as
+   inside one can load in the browser. So neither an http or https resource
+   nor a second file loads;
 3. a `<section data-run="<path>" data-layer="<layer>">` per run in
    `inputs.json`;
 4. the `data-result` of `#same-analysis` equals D45's result recomputed

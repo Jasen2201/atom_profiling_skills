@@ -321,7 +321,10 @@ def check_overview(out) -> list:
     runs_ok = rels is not None and not fails
     page = Page()
     try:
-        page.feed((out / "overview.html").read_text(encoding="utf-8"))
+        html = (out / "overview.html").read_text(encoding="utf-8")
+        # html.parser ends a <style> at `</ style>` or `</style\v>`; a browser does not.
+        page.refused += [repr(m[:40]) for m in re.findall(r"</(?![a-z][a-z0-9]*>).*", html)]
+        page.feed(html)
         page.close()
     except (OSError, ValueError, AssertionError) as e:  # AssertionError: a <![ html.parser cannot name
         return fails + [f"overview.html: {e}"]
