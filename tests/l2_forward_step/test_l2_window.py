@@ -41,8 +41,10 @@ def server(tmp_path):
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    # lives until teardown: a loaded host can take minutes to import ATOM in l2_window.py,
+    # which reads this process's /proc entries before and after the window
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(120)", "atom.entrypoints.openai.api_server",
+        [sys.executable, "-c", "import signal; signal.pause()", "atom.entrypoints.openai.api_server",
          "--model", "/data/m", "-tp", "2", "--torch-profiler-dir", str(root), "--server-port", "1"],
         env={**os.environ, "ATOM_PROFILER_TIMEOUT": "3", "HF_TOKEN": "hf_secret"})
     srv.root, srv.pid = root, proc.pid
