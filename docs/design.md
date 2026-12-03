@@ -1234,16 +1234,21 @@ Basis: the owner's build decision on #62 fixes the two comparisons; code:
 `skills/l2-forward-step/SKILL.md` (Inflation) copies L1's
 `baseline_forward_ms` into `l1_baseline_forward_ms`, and
 `skills/l3-kernel-pipeline/SKILL.md` (In-situ venue) copies
-`<l2>/findings.md` to `inputs/l2_findings.md`, so a match is exact;
-measured: #1's runs match on both pairs (20.903859027413233 on both sides;
+`<l2>/findings.md` to `inputs/l2_findings.md`, so a match is exact.
+The first rests on the agent copying the number unrounded:
+`l2_window.py: main` leaves `l1_baseline_forward_ms` null for the skill to
+fill, so a copy rounded to 20.9 reads as a mismatch, with both values on
+the page. T10 adds "unrounded" to that SKILL.md step. Measured: #1's runs match on both pairs (20.903859027413233 on both sides;
 the two findings files `cmp` equal), #44's decode window matches its L1
 (11.073229307169884), and its prefill window holds null because L1 handed
 L2 the decode instance. Rejected: a relative tolerance such as 0.1%, which
 two L1 runs of one deployment can fall within, where a copied value needs
 none; instance membership (`capture.instance` among L1's instances), which
 cannot tell two deployments on the same `127.0.0.1:<port>` apart and is not
-a field the owner named. Not checked is not a mismatch: low confidence (see
-below).
+a field the owner named; comparing at the shorter value's printed
+precision, under which a copied 20.9 matches every L1 baseline from 20.85
+to 20.95, a tolerance like the first. Not checked is not a mismatch: low
+confidence (see below).
 
 **D46. What the page shows.**
 
@@ -1291,8 +1296,11 @@ either language (#1's findings are English, #61 A3's page Chinese), so only
 a mark tells fixed text apart for D49. Rejected: a separate strings file,
 which the checker can import from the module instead.
 
-**D49. `tools/accept.py overview <dir>`.** A fourth entry in `CHECKS`, which
-reads no findings.md of its own:
+**D49. `tools/accept.py overview <dir>`.** `main` routes `overview` to
+its own `check_overview(dir)` before the layer dispatch, since `check`
+reads `<dir>/findings.md` before it calls a `CHECKS` entry and an overview
+directory has none; the usage line lists `overview` beside the layers.
+`check_overview` checks:
 
 1. `inputs.json` parses, and each run it names is a directory with a
    findings.md;
@@ -1311,8 +1319,11 @@ It parses HTML with `html.parser`, imports D45's rule and D48's dict from
 `skills/overview/overview.py` by path, prints one line per failed check and
 exits 1. Basis: the owner's build decision on #62 lists the checks; #61 A3
 asks exit 0 to mean the page reports one analysis, which only a
-recomputation shows; code: `accept.py: CHECKS, check` dispatch on the
-first argument and import `atomprof` by path. Rejected: checking only that
+recomputation shows; code: `accept.py: main` dispatches on the first
+argument, `accept.py: check` reads and validates the findings block before
+any `CHECKS` entry, and the module imports `atomprof` by path. Rejected: an
+entry in `CHECKS`, which `check` never reaches without a findings.md;
+checking only that
 a result is present, which passes a page calling mismatched runs one
 analysis; scanning the text for `http`, which trips on prose and on
 `open_with` values such as `Perfetto UI (https://ui.perfetto.dev)`.
@@ -1528,7 +1539,7 @@ only reads them).
 | `tests/overview/`, `tests/shared/test_atomprof.py` | D51; `findings_block` on a block `read_findings` rejects | T9 |
 | `tools/accept.py`, `tests/tools/test_accept.py` | D49, D51 | T10 |
 | `skills/overview/SKILL.md` | D50 | T10 |
-| `skills/l1-serving/SKILL.md`, `skills/l2-forward-step/SKILL.md`, `skills/l3-kernel-pipeline/SKILL.md` | D50: the overview line in each last step | T10 |
+| `skills/l1-serving/SKILL.md`, `skills/l2-forward-step/SKILL.md`, `skills/l3-kernel-pipeline/SKILL.md` | D50: the overview line in each last step; D45: L2's Inflation step copies `baseline_forward_ms` unrounded | T10 |
 | `.claude-plugin/marketplace.json`, `README.md` | D1: `./skills/overview` listed, the overview in the plugin description and the skill table | T10 |
 
 **Tasks.** Each is one PR; estimates are weighted lines (rules.md).
