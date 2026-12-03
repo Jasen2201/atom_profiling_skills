@@ -256,14 +256,21 @@ class Page(HTMLParser):
             self.results.append(a.get("data-result"))
         if self._t:  # a data-t element holds text only; a child element makes its text wrong
             self._t[1] += f"<{tag}>"
-            self.texts.append(tuple(self._t))
-        self._t = [a["data-t"], ""] if "data-t" in a else None
+            self.texts.append(tuple(self._t[:2]))
+        self._t = [a["data-t"], "", tag] if "data-t" in a else None
         self._in_style = tag == "style"
 
     def handle_endtag(self, tag):
-        if self._t:
-            self.texts.append(tuple(self._t))
+        if self._t:  # so does another element's end tag
+            if tag != self._t[2]:
+                self._t[1] += f"</{tag}>"
+            self.texts.append(tuple(self._t[:2]))
         self._t, self._in_style = None, False
+
+    def close(self):
+        super().close()
+        if self._t:  # an element open at end of file still shows its text
+            self.texts.append(tuple(self._t[:2]))
 
     def handle_data(self, data):
         if self._t:
