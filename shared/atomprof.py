@@ -211,19 +211,19 @@ def _check(value, spec, where: str, problems: list) -> None:
         problems.append(f"{where}: {type(value).__name__}, expected {names}")
 
 
-_JSON_BLOCK = re.compile(r"^```json[ \t]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
+JSON_BLOCK = re.compile(r"^```json[ \t]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
 
 
-def read_findings(path) -> dict:
+def findings_block(path) -> dict:
     """The last fenced json block of a findings.md (or of `<run_dir>/findings.md`).
 
-    Checks its `layer` and that layer's REQUIRED keys and types; raises
-    ValueError with one line per problem.
+    Checks only that it parses and names a layer of REQUIRED; raises
+    ValueError with one line otherwise, and OSError when the file is unreadable.
     """
     path = Path(path)
     if path.is_dir():
         path = path / "findings.md"
-    blocks = _JSON_BLOCK.findall(path.read_text())
+    blocks = JSON_BLOCK.findall(path.read_text())
     if not blocks:
         raise ValueError(f"{path}: no fenced json block")
     try:
@@ -233,8 +233,17 @@ def read_findings(path) -> dict:
     layer = block.get("layer") if isinstance(block, dict) else None
     if not isinstance(layer, str) or layer not in REQUIRED:
         raise ValueError(f"{path}: layer: expected one of {sorted(REQUIRED)}")
+    return block
+
+
+def read_findings(path) -> dict:
+    """`findings_block`, with its layer's REQUIRED keys and types checked.
+
+    Raises ValueError with one line per problem.
+    """
+    block = findings_block(path)
     problems = []
-    _check(block, REQUIRED[layer], "", problems)
+    _check(block, REQUIRED[block["layer"]], "", problems)
     if problems:
         raise ValueError("\n".join(problems))
     return block
