@@ -67,9 +67,16 @@ Read the section of a format before reading a file in it.
 4. **Timeline and breakdown.** Run
    `python3 <skill-dir>/l1_timeline.py --aiperf <run_dir>/inputs/.../profile_export.jsonl
    --report <run_dir>/inputs/.../report-data.json --out <run_dir>/artifacts --anomalies`.
-   It loads ATOM's `aiperf_to_chrome_trace.py: build_trace`, moves its
-   timestamps to Unix-epoch microseconds, adds one counter track per
-   report-data panel and instance, and writes
+   When AIPerf or report-data came from another host, pass that host's
+   `offset_us` from `clock_offsets` as `--aiperf-offset-us` or
+   `--report-offset-us`: each is subtracted from that input's times as it
+   loads, so both sit on this host's clock. Under PD, pass
+   `--chunked-transfer` when the prefill uses Mooncake chunked transfer,
+   which its command line or `GET /kv_transfer_info` shows (`<recipes>`,
+   PD transfer path). It loads ATOM's
+   `aiperf_to_chrome_trace.py: build_trace`, moves its timestamps to
+   Unix-epoch microseconds, adds one counter track per report-data panel
+   and instance, and writes
    `artifacts/l1_timeline.json.gz` and `artifacts/l1_breakdown.json`. Pass
    `--phase all` to keep AIPerf's warmup records. It fails when
    report-data lacks the ITL, TTFT or forward panels the verdict needs:
@@ -77,7 +84,10 @@ Read the section of a format before reading a file in it.
    `ATOM_ENABLE_METRICS_DEVICE_TIMER=1`, which the `gpu_forward` panels
    need).
 5. **Read the breakdown.** In `l1_breakdown.json`:
-   - `e2e.ttft_split_ms`: routing (mesh TTFT minus prefill TTFT), prefill
+   - `e2e.ttft_split_ms`: routing (relay path: mesh TTFT minus prefill
+     and decode TTFT, since the router sends decode only after prefill
+     answers; chunked transfer: mesh minus decode TTFT, since both leave
+     together and prefill queue and forward overlap the KV wait), prefill
      queue, prefill forward, KV-transfer wait, first decode (decode TTFT
      minus the KV wait); null where the topology has none. Means of the
      report's 5 s points in `e2e.means_window_s`: from the AIPerf phase's
@@ -85,6 +95,8 @@ Read the section of a format before reading a file in it.
      no point's rate window reaches into warmup or the time before the
      phase. When the phase is shorter than the rate window the start is the
      phase's first request and the means include earlier traffic; say so.
+     Routing is a difference of means of separate histograms, so it can
+     come out slightly negative; report it as computed.
    - `e2e.itl_vs_batch`: ITL mean and p90 per rounded decode batch size,
      over every report point;
      `e2e.per_instance`: each instance's millisecond panels, to compare
@@ -110,10 +122,11 @@ Read the section of a format before reading a file in it.
    `prefill_waiting`, `prefill_forward` and `decode_forward` durations to
    confirm or correct the split; spans stay out of the timeline.
 6. **Findings.** Write `<run_dir>/findings.md` in the user's language:
-   where serving time goes, the TTFT split, ITL against batch size,
-   throughput, each anomaly window and what explains it, the verdict and
-   what it means for the next step, clocks, and how to open the
-   timeline. End with the json block: `"layer": "l1"`, `inputs` (the
+   where serving time goes, the TTFT split and, under PD, which transfer
+   path (relay or chunked) it assumed and how that was established, ITL
+   against batch size, throughput, each anomaly window and what explains
+   it, the verdict and what it means for the next step, clocks, and how to
+   open the timeline. End with the json block: `"layer": "l1"`, `inputs` (the
    paths under `inputs/`), `clock_offsets`, `intrusions`, and from
    `l1_breakdown.json` `timeline`, `e2e`, `forward_verdict`, `anomalies`,
    `l2_handoff` and `viewers`. Add `artifacts/report.html` to `viewers`

@@ -2,7 +2,8 @@
 """Build the L1 serving timeline and breakdown from AIPerf and report-data.json.
 
     l1_timeline.py --aiperf profile_export.jsonl --report report-data.json \\
-        --out <run_dir>/artifacts [--anomalies] [--phase profiling]
+        --out <run_dir>/artifacts [--anomalies] [--phase profiling] \\
+        [--aiperf-offset-us X] [--report-offset-us Y] [--chunked-transfer]
 
 Writes `<out>/l1_timeline.json.gz`: ATOM's AIPerf Chrome trace with every
 `ts` moved to Unix-epoch microseconds, plus one counter track per
@@ -12,6 +13,10 @@ inside/outside-forward verdict, per-instance means, a suggested L2 handoff,
 and with `--anomalies` the anomaly windows. Means and the handoff cover only
 the report points whose rate window lies inside the AIPerf phase. Its keys are named as in the
 L1 findings block.
+
+Each offset is the `offset_us` that `clock_offset` recorded for the host the
+input came from; it is subtracted from every time of that input as it loads,
+so both inputs sit on this host's clock.
 """
 
 import argparse
@@ -49,6 +54,12 @@ def bundles(panel):
     return scoped or [("all", panel.get("series") or {})]
 
 
+def tracks(panel):
+    """("all", aggregate) then (instance, series) for each instance of a panel."""
+    return [("all", panel.get("series") or {})] + [
+        (i, b.get("series") or {}) for i, b in (panel.get("instances") or {}).items()]
+
+
 def points(series, stat="mean", span=None):
     """Non-null (t, v) of a statistic, only those with t inside `span` (lo, hi) when given."""
     return [(t, v) for t, v in series.get(stat) or []
@@ -67,15 +78,35 @@ def ratio(a, b):
     return None if a is None or not b else a / b
 
 
+def shift_records(records, offset_us):
+    """AIPerf records with every `*_ns` metadata time moved back by `offset_us`."""
+    shift = round(offset_us * 1000)
+    for r in records:
+        md = r.get("metadata")
+        if isinstance(md, dict):
+            for k, v in md.items():
+                if k.endswith("_ns") and isinstance(v, (int, float)):
+                    md[k] = v - shift
+    return records
+
+
+def shift_report(report, offset_us):
+    """report-data with every series point's time moved back by `offset_us`."""
+    for p in report["panels"]:
+        for _, series in tracks(p):
+            for pts in series.values():
+                for pt in pts:
+                    pt[0] -= offset_us / 1e6
+    return report
+
+
 def counter_events(report):
     """One `ph: C` track per panel and instance; series points are [unix_s, value]."""
     events = [{"name": "process_name", "ph": "M", "pid": COUNTER_PID, "tid": 0,
                "args": {"name": "ATOM Prometheus (report-data.json)"}}]
     for panel in report["panels"]:
         unit = panel.get("unit", "")
-        tracks = [("all", panel.get("series") or {})]
-        tracks += [(i, b.get("series") or {}) for i, b in (panel.get("instances") or {}).items()]
-        for instance, series in tracks:
+        for instance, series in tracks(panel):
             by_t = defaultdict(dict)
             for stat in series:
                 for t, v in points(series, stat):
@@ -149,11 +180,14 @@ def roles(panels):
     return "prefill", "decode", True
 
 
-def breakdown(report, span=None):
+def breakdown(report, span=None, chunked=False):
     """TTFT split, ITL against batch size, forward verdict and per-instance means.
 
     Means average the report points inside `span` (`means_window`); ITL
-    against batch size groups every point by its batch size.
+    against batch size groups every point by its batch size. PD routing is
+    mesh TTFT minus both servers' TTFT on the relay path, where the router
+    sends decode only after prefill answers, and mesh minus decode TTFT when
+    `chunked` (prefill and decode sent together).
     """
     panels = {p["id"]: p for p in report["panels"]}
     pre, dec, pd = roles(panels)
@@ -163,7 +197,10 @@ def breakdown(report, span=None):
 
     ttft = m("mesh_ttft" if pd else "api_ttft")
     kv = m("pd_kv_transfer") if pd else None
-    split = {"routing": sub(m("mesh_ttft"), m("prefill_ttft")) if pd else None,
+    routing = sub(m("mesh_ttft"), m("decode_ttft"))
+    if not chunked:
+        routing = sub(routing, m("prefill_ttft"))
+    split = {"routing": routing if pd else None,
              "prefill_queue": m(f"{pre}_queue_time"),
              "prefill_forward": m(f"{pre}_request_gpu_forward"),
              "kv_transfer_wait": kv,
@@ -265,18 +302,24 @@ def main(argv=None):
     ap.add_argument("--out", type=Path, required=True, help="<run_dir>/artifacts")
     ap.add_argument("--phase", default="profiling", help="AIPerf benchmark phase; 'all' for every phase")
     ap.add_argument("--anomalies", action="store_true", help="add anomaly windows")
+    ap.add_argument("--aiperf-offset-us", type=float, default=0.0,
+                    help="clock offset of the AIPerf host (clock_offset's offset_us)")
+    ap.add_argument("--report-offset-us", type=float, default=0.0,
+                    help="clock offset of the Prometheus host (clock_offset's offset_us)")
+    ap.add_argument("--chunked-transfer", action="store_true",
+                    help="PD prefill uses Mooncake chunked transfer: routing excludes prefill TTFT")
     args = ap.parse_args(argv)
     phase = None if args.phase == "all" else args.phase
 
-    records = load_converter().load_records(args.aiperf)
-    report = json.loads(args.report.read_text())
+    records = shift_records(load_converter().load_records(args.aiperf), args.aiperf_offset_us)
+    report = shift_report(json.loads(args.report.read_text()), args.report_offset_us)
     args.out.mkdir(parents=True, exist_ok=True)
     timeline = args.out / "l1_timeline.json.gz"
     with gzip.open(timeline, "wt") as f:
         json.dump(build_timeline(records, report, phase), f, separators=(",", ":"))
 
     span = means_window(report, records, phase)
-    e2e, verdict = breakdown(report, span)
+    e2e, verdict = breakdown(report, span, args.chunked_transfer)
     e2e["means_window_s"] = span and list(span)
     e2e["throughput"] = throughput(records, phase)
     rel = f"{args.out.name}/{timeline.name}"
