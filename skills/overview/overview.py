@@ -12,7 +12,12 @@ colour through classes, links relative to `<out>`. It holds nothing that
 depends on when, where or in which argument order it was made, so the same
 runs give the same bytes. A run with no findings.md, no parseable last
 block or a layer other than l1, l2, l3 stops the generator with one line
-per run on stderr and exit status 1.
+per run on stderr and exit status 1. So does an L1 run's report-data.json
+or a standalone L3 run's ktrace summary that is present but does not read,
+parse or hold a JSON object (an absent one shows as not recorded), and,
+with L1 and L3 but no L2 chosen, an L3 run's `inputs/l2_findings.md` with
+no parseable last block. Each line starts with the bad file's path, and
+nothing is written.
 """
 
 import argparse
@@ -393,9 +398,7 @@ def l3_parts(r):
              part("evidence", "verdict.evidence", show(get(b, "verdict.evidence"))),
              part("directions", "directions", show(b.get("directions")))]
     if get(b, "run.venue") == "standalone":
-        rel = get(b, "pipeline.ktrace_summary")
-        path = r.dir / rel if isinstance(rel, str) else None
-        phases = json.loads(path.read_text()).get("phases") if path and path.is_file() else None
+        phases = r.report.get("phases") if r.report else None
         bars = [(k, p["total_ns"], f"{json.dumps(p['total_ns'])} ns") for k, p in (phases or {}).items()
                 if isinstance(p, dict) and isnum(p.get("total_ns"))]
         parts.append(part("phase_totals", "pipeline.ktrace_summary", bar_chart(bars)))
@@ -461,6 +464,31 @@ def render(runs, lang, result, pairs, out):
     return re.sub(r'data-t="(\w+)"></', lambda m: f'data-t="{m[1]}">{esc(STRINGS[m[1]][lang])}</', page)
 
 
+def side_file(d, block):
+    """The file `load` reads into Run.report: L1's report-data, a standalone L3's ktrace summary."""
+    if block["layer"] == "l1":
+        return d / "inputs" / "report-data.json"
+    rel = get(block, "pipeline.ktrace_summary")
+    if block["layer"] == "l3" and get(block, "run.venue") == "standalone" and isinstance(rel, str):
+        return d / rel
+    return None
+
+
+def read_object(path):
+    """The JSON object in `path`, None when absent; ValueError `<path>: <reason>` when it does not read."""
+    if path is None or not path.is_file():
+        return None
+    try:
+        value = json.loads(path.read_text())
+    except OSError as e:
+        raise ValueError(f"{path}: {e.strerror}") from None
+    except ValueError as e:
+        raise ValueError(f"{path}: {e}") from None
+    if not isinstance(value, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    return value
+
+
 def load(run_dirs, out):
     """(runs sorted by layer and path relative to `out`, one error line per bad run)."""
     runs, bad = [], []
@@ -469,6 +497,7 @@ def load(run_dirs, out):
         try:
             block = findings_block(path)
             text = path.read_text()
+            report = read_object(side_file(d, block))
         except OSError as e:
             bad.append(f"{path}: {e.strerror}")
             continue
@@ -476,8 +505,6 @@ def load(run_dirs, out):
             bad.append(str(e))
             continue
         prose = text[:list(JSON_BLOCK.finditer(text))[-1].start()]
-        report = d / "inputs" / "report-data.json"
-        report = json.loads(report.read_text()) if block["layer"] == "l1" and report.is_file() else None
         rel = os.path.relpath(os.path.abspath(d), os.path.abspath(out))
         runs.append(Run(block["layer"], rel, d, block, prose, report))
     return sorted(runs, key=lambda r: (r.layer, r.rel)), bad
@@ -493,7 +520,11 @@ def main(argv=None):
     if bad:
         print("\n".join(bad), file=sys.stderr)
         return 1
-    result, pairs = same_analysis([r.dir for r in runs])
+    try:
+        result, pairs = same_analysis([r.dir for r in runs])
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 1
     args.out.mkdir(parents=True, exist_ok=True)
     page = args.out / "overview.html"
     page.write_text(render(runs, args.lang, result, pairs, args.out), encoding="utf-8")

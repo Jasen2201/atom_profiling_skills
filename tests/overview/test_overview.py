@@ -207,6 +207,50 @@ def test_bad_runs_stop_the_generator_with_one_line_each(overview_runs, tmp_path,
     assert not out.exists()
 
 
+def standalone(l3):
+    """Make the L3 run standalone, its ktrace summary at artifacts/ktrace_summary.json."""
+    summary = {"phases": {"load_sum": {"total_ns": 38520.0}, "normalize_store": {"total_ns": 745840.0}}}
+    (l3 / "artifacts").mkdir()
+    (l3 / "artifacts" / "ktrace_summary.json").write_text(json.dumps(summary))
+    rewrite(l3, lambda b: (b["run"].update(venue="standalone"),
+                           b["pipeline"].update(ktrace_summary="artifacts/ktrace_summary.json")))
+
+
+def truncate(text):
+    return text[:len(text) // 2]
+
+
+@pytest.mark.parametrize("names, file, edit", [
+    (("l1",), "inputs/report-data.json", truncate),
+    (("l1",), "inputs/report-data.json", lambda text: "[]"),
+    (("l3",), "artifacts/ktrace_summary.json", truncate),
+    (("l3",), "artifacts/ktrace_summary.json", lambda text: "[]"),
+    (("l1", "l3"), "inputs/l2_findings.md", lambda text: text[:text.rindex("```json")]),
+])
+def test_an_unreadable_side_input_stops_the_generator_naming_it(overview_runs, tmp_path, capsys,
+                                                               names, file, edit):
+    dirs = pick(overview_runs, *names)
+    standalone(overview_runs["l3"][0])
+    bad = dirs[-1] / file
+    bad.write_text(edit(bad.read_text()))
+    out = tmp_path / "o"
+    assert overview.main(["--lang", "en", "--out", str(out), *map(str, dirs)]) == 1
+    err = capsys.readouterr().err.splitlines()
+    assert len(err) == 1 and err[0].startswith(f"{bad}: ")
+    assert not out.exists()
+
+
+def test_a_missing_side_input_is_not_recorded(overview_runs, tmp_path):
+    l1, l3 = pick(overview_runs, "l1", "l3")
+    standalone(l3)
+    for path in (l1 / "inputs" / "report-data.json", l3 / "artifacts" / "ktrace_summary.json"):
+        path.unlink()
+    generate(tmp_path / "o", [l1, l3])
+    html = (tmp_path / "o" / "overview.html").read_text()
+    for source in ("inputs/report-data.json", "pipeline.ktrace_summary"):
+        assert f'<code>{source}</code></h3><span data-t="not_recorded">' in html
+
+
 def test_import_loads_no_atom_module():
     code = ("import sys; import overview; "
             "print(sorted(m for m in sys.modules if m.split('.')[0] in ('atom', 'aiperf_to_chrome_trace')))")
