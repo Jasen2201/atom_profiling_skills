@@ -1,6 +1,7 @@
 import copy
 import json
 import re
+import time
 
 import pytest
 
@@ -108,9 +109,20 @@ def test_clock_offset_of_unreachable_host_raises():
         clock_offset("nohost.invalid")
 
 
+def timed_clock_offset(host):
+    """clock_offset(host), checking its uncertainty against the call's length:
+    ten disjoint round trips lie inside the call, so half the smallest is at
+    most a twentieth of it, however loaded the host."""
+    t0 = time.time_ns()
+    row = clock_offset(host)
+    elapsed_us = (time.time_ns() - t0) / 1000
+    assert 0 < row["uncertainty_us"] <= elapsed_us / 20
+    return row
+
+
 def test_clock_offset_skew_of_5_s_is_measured_and_warned(fake_ssh):
     fake_ssh(5_000_000_000)
-    row = clock_offset("decode-node")
+    row = timed_clock_offset("decode-node")
     assert (row["host"], row["method"]) == ("decode-node", "ssh")
     assert abs(row["offset_us"] - 5_000_000) <= row["uncertainty_us"] + 1
     assert "over 1 ms" in row["warning"]
@@ -118,7 +130,7 @@ def test_clock_offset_skew_of_5_s_is_measured_and_warned(fake_ssh):
 
 def test_clock_offset_skew_of_0_is_measured_unwarned(fake_ssh):
     fake_ssh(0)
-    row = clock_offset("decode-node")
+    row = timed_clock_offset("decode-node")
     assert abs(row["offset_us"]) <= row["uncertainty_us"] + 1
     # a loaded host can stretch the round trip, and so the uncertainty, past 1 ms
     assert ("warning" in row) == (abs(row["offset_us"]) + row["uncertainty_us"] > 1000)
