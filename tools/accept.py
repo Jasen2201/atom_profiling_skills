@@ -1,24 +1,34 @@
 #!/usr/bin/env python3
-"""Check a profiling run directory: `accept.py <layer> <run_dir>`.
+"""Check a profiling run directory: `accept.py <layer> <run_dir>`, or an
+overview directory: `accept.py overview <dir>`.
 
 Reads `<run_dir>/findings.md` with `read_findings`, which checks the
 layer's required keys and types, then checks the artifacts the block names
 and the rules each layer must keep. Prints one line per failed check and
 exits 1; exits 0 when every check passes. A file the block names that does
 not exist is one line, however many keys name it.
+
+An overview directory passes when its `inputs.json` names runs that have a
+findings.md, its `overview.html` holds only the elements and attributes the
+generator writes (so it loads nothing), a section per run, the same-analysis
+result recomputed from the runs, and the fixed text of its language.
 """
 
 import gzip
 import json
 import os
 import re
+import string
 import sys
 from collections import Counter
 from fnmatch import fnmatch
+from html.parser import HTMLParser
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shared"))
-from atomprof import read_findings, redact_env  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "shared"), str(ROOT / "skills" / "overview")]
+from atomprof import findings_block, read_findings, redact_env  # noqa: E402
+from overview import STRINGS, same_analysis  # noqa: E402
 
 # Rank directory names `ModelRunner.__init__` builds from TP, DP and PP.
 RANK_DIR = re.compile(r"(pp\d+_)?(rank_\d+|dp\d+_tp\d+)")
@@ -209,11 +219,117 @@ def check(layer, run_dir) -> list:
     return run.lines()
 
 
+# What the overview generator writes: a page holding anything else may load a resource.
+ELEMENTS = {"html", "head", "meta", "title", "style", "body", "h1", "h2", "h3", "section", "div",
+            "p", "span", "code", "pre", "a", "ul", "li", "table", "tr", "th", "td", "details",
+            "summary", "svg", "rect", "line", "polyline", "circle", "text"}
+ATTRIBUTES = {"lang", "charset", "name", "content", "id", "class", "open", "href", "data-t",
+              "data-result", "data-run", "data-layer", "viewbox", "width", "height", "x", "y",
+              "x1", "y1", "x2", "y2", "cx", "cy", "r", "points"}
+# No quote, backslash, `@` or `(`: so no url(), image-set(), @import or an escape spelling them.
+STYLE_CHARS = set(string.ascii_letters + string.digits + string.whitespace + "#.,:;{}%-_>*[]=")
+# The characters `urllib.parse.quote` writes, no leading `/`: no scheme, no host.
+RELATIVE = re.compile(r"[A-Za-z0-9_.~%-][A-Za-z0-9_.~%/-]*")
+
+
+class Page(HTMLParser):
+    """What `check_overview` reads of a page."""
+
+    def __init__(self):
+        super().__init__()
+        self.refused, self.sections, self.results, self.texts = [], set(), [], []
+        self.lang = self._t = None
+        self.style, self._in_style = "", False
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in ELEMENTS:
+            self.refused.append(f"<{tag}>")
+        for k, v in attrs:
+            if k not in ATTRIBUTES or (k == "href" and (tag != "a" or not RELATIVE.fullmatch(v or ""))):
+                self.refused.append(f"<{tag} {k}={v!r}>")
+        a = dict(attrs)
+        if tag == "html" and self.lang is None:
+            self.lang = a.get("lang")
+        if tag == "section" and "data-run" in a:
+            self.sections.add((a["data-run"], a.get("data-layer")))
+        if a.get("id") == "same-analysis":
+            self.results.append(a.get("data-result"))
+        self._t = [a["data-t"], ""] if "data-t" in a else None
+        self._in_style = tag == "style"
+
+    def handle_endtag(self, tag):
+        if self._t:
+            self.texts.append(tuple(self._t))
+        self._t, self._in_style = None, False
+
+    def handle_data(self, data):
+        if self._t:
+            self._t[1] += data
+        if self._in_style:
+            self.style += data
+
+
+def check_overview(out) -> list:
+    """One line per failed check of an overview directory; empty when all pass."""
+    out, fails = Path(out), []
+    lang = rels = None
+    try:
+        inputs = json.loads((out / "inputs.json").read_text())
+    except (OSError, ValueError) as e:
+        fails.append(f"inputs.json: {e}")
+    else:
+        if (isinstance(inputs, dict) and isinstance(inputs.get("lang"), str)
+                and isinstance(inputs.get("runs"), list) and all(isinstance(r, str) for r in inputs["runs"])):
+            lang, rels = inputs["lang"], inputs["runs"]
+        else:
+            fails.append('inputs.json: expected {"lang": <string>, "runs": [<path>, ...]}')
+    layers = {}
+    for rel in rels or []:
+        try:
+            layers[rel] = findings_block(out / rel)["layer"]
+        except OSError as e:
+            fails.append(f"inputs.json: run {rel}: {e.strerror}")
+        except ValueError as e:
+            fails.append(f"inputs.json: run {rel}: {e}")
+    runs_ok = rels is not None and not fails
+    page = Page()
+    try:
+        page.feed((out / "overview.html").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return fails + [f"overview.html: {e}"]
+    bad_style = sorted(set(page.style) - STYLE_CHARS)
+    if page.refused or bad_style:
+        fails.append("overview.html: may load a resource: "
+                     + ", ".join([*dict.fromkeys(page.refused)]
+                                 + ([f"<style> holds {''.join(bad_style)!r}"] if bad_style else [])))
+    if runs_ok:
+        missing = [f'<section data-run="{r}" data-layer="{layers[r]}">' for r in rels
+                   if (r, layers[r]) not in page.sections]
+        if missing:
+            fails.append(f"sections: missing {', '.join(missing)}")
+        try:
+            result = same_analysis([out / r for r in rels])[0]
+        except (OSError, ValueError) as e:
+            fails.append(f"same analysis: cannot recompute: {e}")
+        else:
+            if page.results != [result]:
+                fails.append(f"same analysis: #same-analysis data-result {page.results}, "
+                             f"recomputed {result!r}")
+    if lang is not None:
+        if page.lang != lang:
+            fails.append(f"language: <html lang> {page.lang!r}, inputs.json lang {lang!r}")
+        wrong = [f"data-t {k!r} reads {t!r}" for k, t in page.texts
+                 if t != STRINGS.get(k, {}).get(lang)]
+        if wrong:
+            fails.append(f"language: not the {lang!r} string: {', '.join(wrong)}")
+    return fails
+
+
 def main(argv) -> int:
-    if len(argv) != 2 or argv[0] not in CHECKS:
-        print(f"usage: accept.py {{{','.join(CHECKS)}}} <run_dir>", file=sys.stderr)
+    if len(argv) != 2 or argv[0] not in (*CHECKS, "overview"):
+        print(f"usage: accept.py {{{','.join(CHECKS)},overview}} <dir>", file=sys.stderr)
         return 2
-    lines = check(*argv)
+    lines = check_overview(argv[1]) if argv[0] == "overview" else check(*argv)
     for line in lines:
         print(line)
     return 1 if lines else 0

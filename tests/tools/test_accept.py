@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import overview
 from atomprof import REQUIRED, read_findings
 
 ACCEPT = Path(__file__).resolve().parents[2] / "tools" / "accept.py"
@@ -224,3 +225,76 @@ def test_missing_findings_or_wrong_layer_fails(tmp_path):
     (run / "findings.md").unlink()
     code, lines = accept("l1", run)
     assert code == 1 and lines == [f"{run / 'findings.md'}: No such file or directory"]
+
+
+def generate(tmp_path, dirs, lang="zh"):
+    out = tmp_path / "overview-x"
+    assert overview.main(["--lang", lang, "--out", str(out), *map(str, dirs)]) == 0
+    return out
+
+
+def accept_overview(out):
+    """`python3 tools/accept.py overview <out>` from the repository root."""
+    proc = subprocess.run([sys.executable, "tools/accept.py", "overview", str(out)],
+                          capture_output=True, text=True, cwd=ACCEPT.parents[1])
+    return proc.returncode, proc.stdout.splitlines()
+
+
+def all_runs(runs):
+    return [runs["l1"][0], *runs["l2"], runs["l3"][0]]
+
+
+def test_good_overview_passes(overview_runs, tmp_path):
+    assert accept_overview(generate(tmp_path, all_runs(overview_runs))) == (0, [])
+
+
+def page_edit(old, new):
+    def edit(out, runs):
+        page = out / "overview.html"
+        html = page.read_text()
+        assert old in html
+        page.write_text(html.replace(old, new, 1))
+    return edit
+
+
+def in_svg(markup):
+    return page_edit("</svg>", f"{markup}</svg>")
+
+
+LOADS = "overview.html: may load a resource: "
+BROKEN_PAGES = [
+    (lambda out, runs: (runs["l2"][1] / "findings.md").unlink(),
+     "inputs.json: run ../atomprof_runs/l2-b: No such file or directory"),
+    (page_edit('data-run="../atomprof_runs/l2-b"', 'data-run="../atomprof_runs/l2-c"'),
+     'sections: missing <section data-run="../atomprof_runs/l2-b" data-layer="l2">'),
+    (page_edit('data-result="partial"', 'data-result="one"'),
+     "same analysis: #same-analysis data-result ['one'], recomputed 'partial'"),
+    (page_edit('<html lang="zh"', '<html lang="en"'), "language: <html lang> 'en', inputs.json lang 'zh'"),
+    (page_edit('data-t="summary">摘要<', 'data-t="summary">Summary<'),
+     "language: not the 'zh' string: data-t 'summary' reads 'Summary'"),
+    (in_svg('<image href="https://example.com/a.png"></image>'),
+     LOADS + "<image>, <image href='https://example.com/a.png'>"),
+    (page_edit("</style>", 'body{background:image-set("https://example.com/a.png" 1x)}</style>'),
+     LOADS + "<style> holds '\"()/'"),
+    *((in_svg(f'<rect {attr}="url(https://example.com/a.svg#x)"></rect>'),
+       LOADS + f"<rect {attr}='url(https://example.com/a.svg#x)'>")
+      for attr in ("fill", "stroke", "style", "filter", "mask", "clip-path", "transform")),
+    *((page_edit("<h1", f'<a href="{href}">x</a><h1'), LOADS + f"<a href='{href}'>")
+      for href in ("https://example.com/", "/etc/passwd", "//example.com/x", "javascript:x")),
+    (in_svg('<circle href="../x"></circle>'), LOADS + "<circle href='../x'>"),
+]
+
+
+@pytest.mark.parametrize("edit, expected", BROKEN_PAGES)
+def test_broken_overview_fails_with_one_line(overview_runs, tmp_path, edit, expected):
+    out = generate(tmp_path, all_runs(overview_runs))
+    edit(out, overview_runs)
+    assert accept_overview(out) == (1, [expected])
+
+
+def test_overview_whose_l3_copy_holds_no_block_fails_with_one_line(overview_runs, tmp_path):
+    l1, l3 = overview_runs["l1"][0], overview_runs["l3"][0]
+    out = generate(tmp_path, [l1, l3])
+    (l3 / "inputs" / "l2_findings.md").write_text("no block\n")
+    code, lines = accept_overview(out)
+    assert code == 1 and len(lines) == 1 and lines[0].startswith("same analysis: cannot recompute: ")
