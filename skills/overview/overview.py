@@ -398,7 +398,6 @@ def l3_parts(r):
              part("evidence", "verdict.evidence", show(get(b, "verdict.evidence"))),
              part("directions", "directions", show(b.get("directions")))]
     if get(b, "run.venue") == "standalone":
-        rel = get(b, "pipeline.ktrace_summary")
         phases = r.report.get("phases") if r.report else None
         bars = [(k, p["total_ns"], f"{json.dumps(p['total_ns'])} ns") for k, p in (phases or {}).items()
                 if isinstance(p, dict) and isnum(p.get("total_ns"))]
