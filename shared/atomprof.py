@@ -14,6 +14,10 @@ import subprocess
 import time
 from pathlib import Path
 
+# The one ssh argv prefix every remote step runs, rsync's `-e` included.
+# Tests point it at a local fake.
+SSH = ["ssh", "-o", "BatchMode=yes"]
+
 
 def atom_root() -> Path:
     """The ATOM checkout that `import atom` loads, found without importing it."""
@@ -35,8 +39,8 @@ def fetch(srcs, run_dir) -> list:
     """Copy local paths or `host:path` sources into `<run_dir>/inputs/`.
 
     A local source lands in `inputs/`, a remote one in `inputs/<host>/`,
-    each under its own base name. Remote sources go through rsync over ssh
-    in batch mode, so a missing key fails instead of prompting. When any
+    each under its own base name. Remote sources go through rsync over
+    `SSH`, in batch mode, so a missing key fails instead of prompting. When any
     source fails, raises RuntimeError listing one `scp` command per failed
     source for a human to run.
     """
@@ -50,7 +54,7 @@ def fetch(srcs, run_dir) -> list:
         dest = (inputs / remote[0].rpartition("@")[2]) if remote else inputs
         dest.mkdir(parents=True, exist_ok=True)
         run = subprocess.run(
-            ["rsync", "-a", "-e", "ssh -o BatchMode=yes", src, f"{dest}/"],
+            ["rsync", "-a", "-e", shlex.join(SSH), src, f"{dest}/"],
             capture_output=True,
             text=True,
         )
@@ -66,32 +70,39 @@ def fetch(srcs, run_dir) -> list:
     return fetched
 
 
-def _round_trip(host: str):
-    """(local send ns, remote ns, local receive ns) for one ssh round trip."""
-    t0 = time.time_ns()
-    run = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", host, "python3 -c 'import time;print(time.time_ns())'"],
-        capture_output=True,
-        text=True,
-    )
-    t1 = time.time_ns()
-    if run.returncode:
-        raise RuntimeError(f"ssh {host} failed: {run.stderr.strip()}")
-    return t0, int(run.stdout), t1
+# Remote stamp loop: one epoch-ns stamp per input line. Written for a remote
+# Python 3.6, which lacks time.time_ns().
+_STAMP_LOOP = "import sys,time\nfor _ in sys.stdin: print(int(time.time()*1e9))"
 
 
 def clock_offset(host=None) -> dict:
     """Clock offset of `host` against this host, as a findings row.
 
-    The local host is offset 0, method `local`. A remote host takes three
-    ssh round trips; offset is the remote stamp minus the local midpoint of
-    the smallest-RTT trip, uncertainty half that RTT. A `warning` key is
-    added when |offset| + uncertainty exceeds 1 ms.
+    The local host is offset 0, method `local`. A remote host gets one ssh
+    session running a stamp loop, asked for ten stamps; offset is the remote
+    stamp minus the local midpoint of the smallest-RTT round trip,
+    uncertainty half that RTT. A `warning` key is added when |offset| +
+    uncertainty exceeds 1 ms.
     """
     if host in (None, "localhost", socket.gethostname(), socket.getfqdn()):
         return {"host": host or socket.gethostname(), "offset_us": 0.0,
                 "uncertainty_us": 0.0, "method": "local"}
-    t0, remote, t1 = min((_round_trip(host) for _ in range(3)), key=lambda r: r[2] - r[0])
+    ssh = subprocess.Popen([*SSH, host, shlex.join(["python3", "-uc", _STAMP_LOOP])],
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    trips = []
+    try:
+        for _ in range(10):
+            t0 = time.time_ns()
+            ssh.stdin.write(b"\n")
+            ssh.stdin.flush()
+            stamp = ssh.stdout.readline()
+            trips.append((t0, int(stamp), time.time_ns()))
+    except (BrokenPipeError, ValueError):  # the session died; its stderr says why
+        pass
+    err = ssh.communicate()[1].decode(errors="replace")
+    if len(trips) < 10:
+        raise RuntimeError(f"ssh {host} failed: {err.strip()}")
+    t0, remote, t1 = min(trips, key=lambda r: r[2] - r[0])
     row = {"host": host, "offset_us": (remote - (t0 + t1) / 2) / 1000,
            "uncertainty_us": (t1 - t0) / 2000, "method": "ssh"}
     if abs(row["offset_us"]) + row["uncertainty_us"] > 1000:

@@ -4,7 +4,6 @@ import re
 
 import pytest
 
-import atomprof
 from atomprof import atom_root, clock_offset, fetch, read_findings, redact_env
 
 VIEWER = [{"path": "artifacts/x.json.gz", "open_with": "Perfetto UI"}]
@@ -108,27 +107,44 @@ def test_clock_offset_of_unreachable_host_raises():
         clock_offset("nohost.invalid")
 
 
-def _inject(monkeypatch, trips):
-    trips = iter(trips)
-    monkeypatch.setattr(atomprof, "_round_trip", lambda host: next(trips))
+def test_clock_offset_skew_of_5_s_is_measured_and_warned(fake_ssh):
+    fake_ssh(5_000_000_000)
+    row = clock_offset("decode-node")
+    assert (row["host"], row["method"]) == ("decode-node", "ssh")
+    assert abs(row["offset_us"] - 5_000_000) < 1000 and row["uncertainty_us"] < 1000
+    assert "over 1 ms" in row["warning"]
 
 
-def test_clock_offset_uses_the_smallest_rtt_midpoint(monkeypatch):
-    # (local send ns, remote ns, local receive ns); the middle trip has the smallest RTT.
-    _inject(monkeypatch, [(0, 5_000_000, 4_000_000),
-                          (10_000_000, 10_300_000, 10_200_000),
-                          (20_000_000, 19_000_000, 21_000_000)])
-    row = clock_offset("node-16")
-    assert row == {"host": "node-16", "offset_us": 200.0, "uncertainty_us": 100.0,
-                   "method": "ssh"}
+def test_clock_offset_skew_of_0_is_measured_unwarned(fake_ssh):
+    fake_ssh(0)
+    row = clock_offset("decode-node")
+    assert abs(row["offset_us"]) < 1000 and row["uncertainty_us"] < 1000
+    assert "warning" not in row
 
 
-def test_clock_offset_warns_over_one_millisecond(monkeypatch):
-    _inject(monkeypatch, [(0, 950_000, 200_000)] * 3)  # offset 850 us, +/- 100 us
-    assert "warning" not in clock_offset("node-16")
-    _inject(monkeypatch, [(0, 1_050_000, 200_000)] * 3)  # offset 950 us, +/- 100 us
-    row = clock_offset("node-16")
-    assert row["offset_us"] == 950.0 and "over 1 ms" in row["warning"]
+def test_fetch_over_ssh_lands_under_the_host(fake_ssh, tmp_path):
+    fake_ssh(5_000_000_000)  # skew touches only the stamp loop, not rsync
+    src = tmp_path / "remote"
+    (src / "rank_0").mkdir(parents=True)
+    (src / "rank_0" / "t.json.gz").write_bytes(b"trace")
+    (src / "cmdline").write_bytes(b"python3\0-m\0atom\0")
+
+    got = fetch([f"prefill-node:{src}/cmdline", f"user@prefill-node:{src}/rank_0/"],
+                tmp_path / "run")
+
+    host = (tmp_path / "run").resolve() / "inputs" / "prefill-node"
+    assert got == [host / "cmdline", host / "rank_0"]
+    assert (host / "cmdline").read_bytes() == b"python3\0-m\0atom\0"
+    assert (host / "rank_0" / "t.json.gz").read_bytes() == b"trace"
+
+
+def test_fetch_over_ssh_of_a_missing_path_lists_its_scp(fake_ssh, tmp_path):
+    fake_ssh()
+    src = f"prefill-node:{tmp_path}/no_such_trace.json.gz"
+    with pytest.raises(RuntimeError) as err:
+        fetch([src], tmp_path / "run")
+    dest = (tmp_path / "run").resolve() / "inputs" / "prefill-node"
+    assert f"scp -r {src} {dest}/" in str(err.value)
 
 
 def test_redact_env_hides_secret_names_only():
