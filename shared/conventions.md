@@ -73,7 +73,8 @@ by the symbol named, or use the summary.
 ## Remote inputs
 
 An input named `host:path` is fetched with `fetch([...], <run_dir>)`:
-rsync over `ssh -o BatchMode=yes` into `inputs/<host>/`; a local path is
+rsync over `atomprof.SSH`, ssh in batch mode and the one ssh command every
+remote step runs, into `inputs/<host>/`; a local path is
 copied into `inputs/`. When ssh fails, `fetch` raises with one `scp`
 command per file: list them for the user and stop. Nothing is launched on a
 remote host.
@@ -82,7 +83,7 @@ remote host.
 
 Timelines from different hosts are compared only after
 `clock_offset(<host>)` has been recorded for each host in `clock_offsets`.
-It takes three ssh round trips and keeps the smallest-RTT one; the local
+It asks one ssh session for ten stamps and keeps the smallest-RTT one; the local
 host is offset 0 with method `local`. When the returned row carries a
 `warning` (offset plus uncertainty above 1 ms), repeat it in the findings
 prose.
