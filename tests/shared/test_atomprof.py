@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from atomprof import atom_root, clock_offset, fetch, read_findings, redact_env
+from atomprof import atom_root, clock_offset, fetch, findings_block, read_findings, redact_env
 
 VIEWER = [{"path": "artifacts/x.json.gz", "open_with": "Perfetto UI"}]
 WINDOW = [{"kind": "window", "start_us": 1.0, "end_us": 2.0, "what": "torch profiler"}]
@@ -223,3 +223,21 @@ def test_read_findings_reports_each_bad_key(tmp_path, block, lines):
 def test_read_findings_rejects_a_missing_or_unreadable_block(tmp_path, blocks, message):
     with pytest.raises(ValueError, match=re.escape(message)):
         read_findings(_write(tmp_path, *blocks) / "findings.md")
+
+
+def test_findings_block_returns_a_block_read_findings_rejects(tmp_path):
+    # Runs written before a key was added to REQUIRED, such as e2e.failures.
+    block = _broken("l1", lambda b: b["e2e"].pop("failures"))
+    _write(tmp_path, block)
+    assert findings_block(tmp_path) == block
+    with pytest.raises(ValueError, match=re.escape("e2e.failures: missing")):
+        read_findings(tmp_path)
+
+
+@pytest.mark.parametrize("blocks, message", [
+    ((), "no fenced json block"),
+    (({"layer": "l1"}, "[1, 2]"), "layer: expected one of ['l1', 'l2', 'l3']"),
+])
+def test_findings_block_rejects_a_block_without_a_layer(tmp_path, blocks, message):
+    with pytest.raises(ValueError, match=re.escape(message)):
+        findings_block(_write(tmp_path, *blocks))
