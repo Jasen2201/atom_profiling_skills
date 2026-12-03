@@ -124,6 +124,7 @@ def redact_env(env: dict) -> dict:
 # one-item list whose item spec every element must match.
 NUM = (int, float)
 OPT_NUM = (int, float, type(None))
+OPT_INT = (int, type(None))
 OPT_LIST = (list, type(None))
 ANY = object
 RANK = (int, str)
@@ -139,6 +140,7 @@ REQUIRED = {
                                                    "kv_transfer_wait", "first_decode")},
             "itl_vs_batch": ANY,
             "throughput": ANY,
+            "failures": {k: OPT_INT for k in ("kv_transfer", "cancelled", "empty_replies")},
         },
         "anomalies": [{"start_us": NUM, "end_us": NUM, "role": str, "instance": str,
                        "series": str, "regime": ANY}],

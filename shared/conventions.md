@@ -61,6 +61,8 @@ by the symbol named, or use the summary.
 | `atom/model_engine/arg_utils.py` | `EngineArgs.add_cli_args`, `from_cli_args`, `create_engine` | The server and engine command-line arguments, including TP, DP and PP. |
 | `atom/model_engine/run_labels.py` | `build_run_label` | Step labels `prefill`, `decode`, `eager_decode`, `dummy_*`, with fields `bs`, `tok`, `ctx`, `p`/`d`. |
 | `atom/utils/envs.py` | `ATOM_PROFILER_*`, `ATOM_PROFILER_TIMEOUT`, `ATOM_SHUTDOWN_TIMEOUT_S`, `ATOM_MONO_TIMELINE` | Profiler detail flags; stop-profile wait (300 s default); worker shutdown timeout (5 s default); mono timeline prefix. |
+| `atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py` | `_complete_recv`, `_fail_recv` | A failed KV receive on the decode side logs `[CONSUMER] req <id> failed;` when it holds the request's pages (`ATOM_PD_FAILED_WRITE_HOLD_S` above 0, 60 by default) and `[CONSUMER] Producer reported transfer failure for req <id>` when it reports the failure. |
+| `atom/utils/__init__.py` | `getLogger` | Console lines are stamped `[atom %H:%M:%S]`, with no date or zone, unless `ATOM_LOG_MORE` is set. |
 | `atom/config.py` | `HF_TOKEN` | Read from the environment, so a recorded server environment needs redaction. |
 | `atom/model_engine/scheduler.py` | `ScheduledBatch.context_lens` | A prefill's cached plus scheduled tokens; a decode's sequence length. |
 | `atom/model_engine/engine_core.py` | shutdown | Kills a worker after `ATOM_SHUTDOWN_TIMEOUT_S`. |
@@ -69,6 +71,11 @@ by the symbol named, or use the summary.
 | `tools/analyze_trace_summary.py` | `load_trace_events`, `parse_label` | Loads a kineto trace's events; parses a step label's `key=value` fields. |
 | `tools/parse_trace.py` | `decode_gpu_window`, `replay_kernels_in_window`, `union_duration` | Finds a label's GPU window by `External id`, the kernels inside it, and the union length of intervals. |
 | `.claude/skills/capture-trace/SKILL.md` | profiler setup | The torch-profiler directory keeps earlier traces; profiler flags belong on the server. |
+
+AIPerf is not part of ATOM; L1 reads one line of its log, written by
+`aiperf/timing/phase/runner.py: _format_phase_complete` in the installed
+`aiperf` package: `Phase <phase> complete | completed=<n>, cancelled=<n>,
+errors=<n>`, numbers with thousands separators (AIPerf 0.8.0).
 
 ## Remote inputs
 
