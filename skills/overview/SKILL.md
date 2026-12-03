@@ -17,8 +17,8 @@ directory and its findings block.
 
 The user names the layers (l1, l2, l3). For each named layer:
 
-1. the run directories that layer's skill wrote in this session;
-2. otherwise the directories the user names;
+1. the directories the user names;
+2. otherwise the run directories that layer's skill wrote in this session;
 3. otherwise the newest `./atomprof_runs/<layer>-*` (the names sort by
    their UTC stamp).
 
