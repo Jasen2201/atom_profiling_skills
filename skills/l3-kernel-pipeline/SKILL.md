@@ -220,7 +220,9 @@ decoder path, counters), arch `gfx942`, consistency, perturbation},
 summary}, counters, roofline, and mono or ktrace when present}, `verdict`,
 `directions`, `intrusions`, `viewers` (`artifacts/rocprof/ui_output_agent_*`
 in ROCprof Compute Viewer, the l3_att_summary.json, any timeline). Then
-`python3 <repo>/tools/accept.py l3 <run_dir>`.
+`python3 <repo>/tools/accept.py l3 <run_dir>`. When two or more layers have
+run in this session, tell the user that `atom-profiling-overview` can put
+them on one page.
 
 ## Standalone venue
 
@@ -262,4 +264,6 @@ phases. Run on one GPU that `rocm-smi` shows idle (`HIP_VISIBLE_DEVICES=<g>`).
    `.pftrace.gz` paths and `pipeline.ktrace_summary` the summary path. Base
    the verdict on the per-wave phase times and the stats, and list each
    `.pftrace.gz` in `viewers` with Perfetto UI.
-7. `python3 <repo>/tools/accept.py l3 <run_dir>`.
+7. `python3 <repo>/tools/accept.py l3 <run_dir>`. When two or more layers
+   have run in this session, tell the user that `atom-profiling-overview`
+   can put them on one page.

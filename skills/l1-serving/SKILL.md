@@ -157,4 +157,6 @@ Read the section of a format before reading a file in it.
    instance, where L2 opens its window. Add `artifacts/report.html` to
    `viewers` (open with a browser) when ATOM wrote one.
 7. **Check.** Run `python3 <repo>/tools/accept.py l1 <run_dir>` and fix
-   every line it prints before reporting.
+   every line it prints before reporting. When two or more layers have run
+   in this session, tell the user that `atom-profiling-overview` can put
+   them on one page.
