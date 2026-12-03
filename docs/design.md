@@ -6,7 +6,11 @@ forward-step (L2) and kernel-pipeline (L3) layers, their shared conventions,
 their scripts, and the acceptance checker. The requirement, its goals and its
 acceptance items A1-A7 live in #1 and are not restated here. Its extension to
 a 1P1D deployment with simulated hosts, acceptance items B1-B5, lives in
-[#44](https://github.com/jgong5/atom_profiling_skills/issues/44). The principles
+[#44](https://github.com/jgong5/atom_profiling_skills/issues/44). A fourth
+skill, an HTML overview across the layers' runs, and the change of #1's A1
+to four skills live in
+[#61](https://github.com/jgong5/atom_profiling_skills/issues/61), acceptance
+items A1-A4 there, written #61 A1 and so on below. The principles
 in force are the agent-team default list plus [principles.md](principles.md).
 
 Code facts below were checked at ATOM `adc8f9d8e4` (`/workspace/ATOM`, what
@@ -148,11 +152,12 @@ flowchart LR
 
 L1 and L2 run unchanged on fetched files; nothing is launched.
 
-### S7. Plugin and tests (A1, A2, B5)
+### S7. Plugin and tests (A1, A2, B5, #61 A1, #61 A2)
 
 ```mermaid
 flowchart LR
-  M[.claude-plugin/marketplace.json: plugin atom-profiling, three skills] --> V[claude plugin validate . on the host]
+  M[.claude-plugin/marketplace.json: plugin atom-profiling, four skills] --> V[claude plugin validate . on the host]
+  V --> I[throwaway CLAUDE_CONFIG_DIR: marketplace add, install, plugin details lists four skills]
   T[tests/ synthetic fixtures, ATOM helpers loaded from ATOM_ROOT] --> PY[python3 -m pytest tests -q in the container]
 ```
 
@@ -230,6 +235,62 @@ flowchart LR
   CHK --> PY[python3 -m pytest tests -q -k skew]
 ```
 
+### S12. One page over L1, L2 and L3 of one analysis (#61 Goals 1-5, A3)
+
+```mermaid
+flowchart TD
+  U[user asks for an overview of L1, L2, L3 in Chinese] --> C{runs from this session?}
+  C -->|yes| R[those run dirs]
+  C -->|no| L[list newest atomprof_runs/layer-* per named layer, or the dirs the user names] --> OK[user confirms] --> R
+  R --> G[overview.py --lang zh --out atomprof_runs/overview-stamp run dirs]
+  G --> B[per run: findings_block, prose before the block]
+  B --> RD[L1: inputs/report-data.json]
+  B --> SA[same-analysis: L2 baseline equals L1 baseline; L3 l2_findings.md equals L2 findings.md]
+  RD --> P[overview.html: summary, one section per run, charts as inline SVG, prose folded, relative viewer links]
+  SA --> P
+  B --> P
+  G --> J[inputs.json: lang, runs relative to the overview dir]
+  P --> ACC[tools/accept.py overview dir: exit 0, result one]
+  J --> ACC
+```
+
+### S13. A disaggregated deployment with one L2 window per instance (#61 A4)
+
+```mermaid
+flowchart TD
+  U[user asks in English for L1 and L2 of 44acc] --> R[44acc/l1, 44acc/l2-decode.1, 44acc/l2-prefill.1]
+  R --> G[overview.py --lang en]
+  G --> D[decode L2: l1_baseline_forward_ms 11.07 equals L1 baseline: match]
+  G --> PF[prefill L2: l1_baseline_forward_ms null: not checked]
+  D --> RES[result partial, both pairs listed]
+  PF --> RES
+  G --> TS[L1 time series with PD panels: KV wait, decode waiting_kv, mesh TTFT; anomaly windows shaded]
+  RES --> P[overview.html: one L1 section, two L2 sections]
+  TS --> P
+  P --> ACC[tools/accept.py overview dir: exit 0]
+```
+
+### S14. Runs that may not belong together (#61 Goal 3, A2)
+
+```mermaid
+flowchart LR
+  L1[L1 run: baseline 20.9] --> CMP{L2 capture.l1_baseline_forward_ms}
+  L2[L2 run of another L1 run: baseline 11.1] --> CMP
+  CMP -->|differs| MM[pair mismatch]
+  MM --> TOP[summary: may not be one analysis, naming the pair and both values]
+  TOP --> T[pytest: data-result mismatch]
+```
+
+### S15. Users learn the overview exists (#61 Goal 6)
+
+```mermaid
+flowchart LR
+  A[a layer skill's last step: accept.py passed] --> N{two or more layers run in this session?}
+  N -->|yes| H[tell the user atom-profiling-overview can put them on one page]
+  N -->|no| E[report as before]
+  Q[user asks for an overview, summary page, 总览, 汇总] --> DESC[the overview skill's description matches] --> S12[S12]
+```
+
 ## Decisions
 
 Each names its basis (`code:`, `reference:`, `principle:`, or `measured`)
@@ -239,9 +300,10 @@ and its strongest rejected alternative.
 
 **D1. Plugin and marketplace.** One `.claude-plugin/marketplace.json`, one
 plugin `atom-profiling` with `source: "./"` and a `skills` list of
-`./skills/l1-serving`, `./skills/l2-forward-step`, `./skills/l3-kernel-pipeline`;
+`./skills/l1-serving`, `./skills/l2-forward-step`, `./skills/l3-kernel-pipeline`
+and, since #61, `./skills/overview`;
 no `plugin.json`. Skill names: `atom-serving-profile`, `atom-step-profile`,
-`atom-kernel-pipeline`. Basis: reference: jgong5/skills
+`atom-kernel-pipeline`, `atom-profiling-overview`. Basis: reference: jgong5/skills
 `.claude-plugin/marketplace.json` serves its plugins this way. Rejected: a
 `plugins/atom-profiling/.claude-plugin/plugin.json` subtree, one more manifest
 and path level for one plugin.
@@ -1110,6 +1172,212 @@ defects are measured, not blocking; requirement #44 B3 needs one window per
 instance that reaches an L3 handoff. Rejected: a lighter load for B3, whose
 window would show a regime other than the one L1's handoff names.
 
+### Overview (#61)
+
+**D42. Reading a run.** `atomprof.findings_block(path)` returns the last
+fenced json block of a findings.md (or of `<run_dir>/findings.md`) without
+checking `REQUIRED`; `read_findings` becomes that call plus its check. The
+generator uses `findings_block` and never validates: a key it would show
+that the block lacks renders as "not recorded". Basis: measured:
+`read_findings` raises on #1's acceptance runs, which #61 A3 names, because
+L1's `e2e.failures` (D37) and L2's `capture.host` (D39) were added after
+they were written; principle: High cohesion (one parser of the block).
+Rejected: `read_findings` as is, which fails A3; a copy of `_JSON_BLOCK` in
+the generator, a second parser of one format.
+
+**D43. What the page reads.** Each run's block, and its prose: findings.md
+up to the last json fence. L1's `inputs/report-data.json`. A summary file
+only through a path the block names and only for what the block lacks,
+which today is L3 standalone's `pipeline.ktrace_summary` (phase totals).
+L3's `inputs/l2_findings.md`, for D45. Nothing else. Basis: #61 Goal 2
+limits content to what the runs wrote; code: the findings steps of
+`skills/l1-serving/SKILL.md`, `skills/l2-forward-step/SKILL.md` and
+`skills/l3-kernel-pipeline/SKILL.md` copy `l1_breakdown.json`,
+`l2_steps.json`, the rank breakdown and the ATT summary into the block,
+while the standalone venue records only the path of `ktrace_summary.json`.
+Rejected: reading every layer's summary files, a second reader of data the
+block carries, by file names no block contract fixes.
+
+**D44. Generator.** `skills/overview/overview.py --lang zh|en --out <dir>
+RUN_DIR...`, standard library only. Each run's layer is its block's
+`layer`; a run with no findings.md, no parseable last block, or a layer
+other than l1, l2, l3 stops the generator with one line per run. It writes
+`<out>/overview.html` and `<out>/inputs.json`, `{"lang": ..., "runs":
+[...]}` with each run's path relative to `<out>`, and links every file it
+names relative to `<out>`. Runs are ordered by layer, then path. The page
+holds no generation time, random id or path of the generating host; values
+the runs recorded, such as `meta.model` or an anomaly's times, appear as
+recorded. Numbers the generator computes have fixed precision, so the
+same runs give the same bytes in any argument order.
+The SKILL.md passes `--out ./atomprof_runs/overview-<UTC stamp>/` (D5's
+naming). Basis: the owner's build decisions on #62 (a deterministic
+generator, `--lang`, `inputs.json`); #61 Goal 5; code:
+`l1_timeline.py` likewise takes `--out` from the skill. Rejected: a flag
+per layer (`--l1 DIR`), which can only disagree with the block's `layer`; a
+generation time on the page, which breaks byte equality while the directory
+name already carries the time.
+
+**D45. Same analysis.** Pairs, each a match, a mismatch or not checked:
+
+- each L2 run against the chosen L1 runs: a match when its
+  `capture.l1_baseline_forward_ms` equals (`==`) some L1 run's
+  `l2_handoff.baseline_forward_ms`, a mismatch when it differs from all,
+  not checked when either side is null or absent;
+- each L3 run against the chosen L2 runs: a match when its
+  `inputs/l2_findings.md` is byte-equal to some L2 run's `findings.md`, a
+  mismatch when it differs from all, not checked when the file is absent.
+  With L1 chosen but no L2, the `capture.l1_baseline_forward_ms` of the
+  block in `inputs/l2_findings.md` is compared with L1 as above.
+
+The page result is `mismatch` when any pair mismatches, else `one` when
+every pair matched, else `partial`; `none` when no pair exists (one layer
+chosen). The summary shows the result and every pair with both values as
+recorded: each number by `repr`, which prints any two different floats
+differently, so a mismatched pair cannot print equal.
+Basis: the owner's build decision on #62 fixes the two comparisons; code:
+`skills/l2-forward-step/SKILL.md` (Inflation) copies L1's
+`baseline_forward_ms` into `l1_baseline_forward_ms`, and
+`skills/l3-kernel-pipeline/SKILL.md` (In-situ venue) copies
+`<l2>/findings.md` to `inputs/l2_findings.md`, so a match is exact.
+The first rests on the agent copying the number unrounded:
+`l2_window.py: main` leaves `l1_baseline_forward_ms` null for the skill to
+fill, so a copy rounded to 20.9 reads as a mismatch, with both values on
+the page. T10 adds "unrounded" to that SKILL.md step. Measured: #1's runs match on both pairs (20.903859027413233 on both sides;
+the two findings files `cmp` equal), #44's decode window matches its L1
+(11.073229307169884), and its prefill window holds null because L1 handed
+L2 the decode instance. Rejected: a relative tolerance such as 0.1%, which
+two L1 runs of one deployment can fall within, where a copied value needs
+none; instance membership (`capture.instance` among L1's instances), which
+cannot tell two deployments on the same `127.0.0.1:<port>` apart and is not
+a field the owner named; comparing at the shorter value's printed
+precision, under which a copied 20.9 matches every L1 baseline from 20.85
+to 20.95, a tolerance like the first. Not checked is not a mismatch: low
+confidence (see below).
+
+**D46. What the page shows.**
+
+| Part | Content, from the block unless named |
+|---|---|
+| Summary | each run: layer, relative link, deployment (L1: `report-data.json` `meta.model` and `meta.instances`; L2: `capture.instance`, `capture.host`, `l3_handoff.tp`; L3: `run.venue`, `run.arch`); the verdicts in layer order (`forward_verdict.verdict`, `kernel_verdict`, `verdict.class`); D45's result and pairs; every run's `intrusions` |
+| L1 | TTFT split (`e2e.ttft_split_ms`) as a stacked bar; ITL against batch size (`e2e.itl_vs_batch`); `e2e.throughput` and `e2e.failures`; `e2e.per_instance`; `anomalies`; `clock_offsets`; the time series (D47) |
+| L2 | per rank: mean step, compute, collective and wait, straggler, dummy share (`rank_steps`); `breakdown.categories` shares as bars, with `launch_gap_share`; `breakdown.top_kernels`; `capture.inflation`; `l3_handoff` |
+| L3 | `run.consistency`, `run.perturbation`; `pipeline.att.stall_share` as bars; `pipeline.att.hotspots`; `pipeline.counters`; `pipeline.roofline`; `verdict.evidence`, `directions`; standalone: phase totals from `pipeline.ktrace_summary`, as bars |
+| Every run | the findings prose, verbatim in `<pre>` inside a closed `<details>`; `viewers` as relative links with `open_with` |
+
+Basis: #61 Goal 2. Rejected: rendering the prose's Markdown as HTML, a
+renderer the standard library lacks, where Goal 2 asks for it verbatim.
+
+**D47. Charts.** Inline SVG with no script: each bar, point or band holds a
+`<title>` with its label and value, which the browser shows on hover; each
+run section and each prose block folds with `<details>`. L1's time series
+is one small chart per report-data panel present among `decode_itl`,
+`decode_batch_size`, `<role>_gpu_forward`, `<role>_queue_time` (each its
+`mean`), `pd_kv_transfer` (`mean`), `decode_queues` (`waiting_kv`) and
+`mesh_ttft` (`mean`), one line per instance through
+`l1_timeline.py: bundles` and `points`, imported, over `meta.start` to
+`meta.end`, with every L1 anomaly window shaded on every chart. A panel the
+file lacks is skipped, so the aggregated and PD cases need no branch.
+Basis: the owner's build decisions on #62 (inline SVG, hover values,
+folding; the metric list); measured: #1's report-data has
+`standalone_gpu_forward`, `standalone_queue_time`, `decode_itl` and
+`decode_batch_size`, and #44's adds the prefill and decode variants,
+`pd_kv_transfer`, `decode_queues` and `mesh_ttft`; reference: MDN on
+[SVG `<title>`](https://developer.mozilla.org/en-US/docs/Web/SVG/Element/title),
+shown as a tooltip, and
+[`<details>`](https://developer.mozilla.org/en-US/docs/Web/HTML/Element/details);
+principle: KISS (use what the project has: `bundles` is the one reader of
+the panel layout). Rejected: JavaScript tooltips and toggles, code the
+tests cannot run for what the browser does; shifting report-data points by
+L1's clock offsets, which the block does not tie to a host and which D9
+keeps far below one 5 s report step.
+
+**D48. Language.** One dict in `overview.py` maps each key to its Chinese
+and English string: every heading, label, table header, result phrase and
+"not recorded". Each fixed string sits in an element with
+`data-t="<key>"`, and `<html lang>` is `--lang`. Identifiers, values,
+units and the prose stay as written. Basis: #61 Goal 4; the prose may be in
+either language (#1's findings are English, #61 A3's page Chinese), so only
+a mark tells fixed text apart for D49. Rejected: a separate strings file,
+which the checker can import from the module instead.
+
+**D49. `tools/accept.py overview <dir>`.** `main` routes `overview` to
+its own `check_overview(dir)` before the layer dispatch, since `check`
+reads `<dir>/findings.md` before it calls a `CHECKS` entry and an overview
+directory has none; the usage line lists `overview` beside the layers.
+`check_overview` checks:
+
+1. `inputs.json` parses, and each run it names is a directory with a
+   findings.md;
+2. `overview.html` exists and loads nothing: every element is one the
+   generator writes and every attribute one it writes, both allowlists in
+   `accept.py` (the SVG elements are shapes, `<text>` and `<title>`; no
+   `<image>`, `<use>`, `<feImage>` or `<foreignObject>`; no `style` or
+   `on*` attribute); `href` appears only on `<a>`, as a relative path with
+   no scheme and no leading `/`; the `<style>` text is drawn from a
+   character allowlist in `accept.py` (ASCII letters, digits, whitespace
+   and `# . , : ; { } % - _ > * [ ] =`), so it holds no quote, backslash,
+   `@` or `(`, and the generator writes colours in hex. Without `(` no CSS
+   function such as `url()` or `image-set()` exists, without `@` no
+   `@import`, and without a backslash no escape spells either. So neither
+   an http or https resource nor a second file loads;
+3. a `<section data-run="<path>" data-layer="<layer>">` per run in
+   `inputs.json`;
+4. the `data-result` of `#same-analysis` equals D45's result recomputed
+   from the runs;
+5. `<html lang>` equals `inputs.json`'s `lang`, and each `data-t`
+   element's text equals that key's string in that language.
+
+It parses HTML with `html.parser`, imports D45's rule and D48's dict from
+`skills/overview/overview.py` by path, prints one line per failed check and
+exits 1. Basis: the owner's build decision on #62 lists the checks; #61 A3
+asks exit 0 to mean the page reports one analysis, which only a
+recomputation shows; code: `accept.py: main` dispatches on the first
+argument, `accept.py: check` reads and validates the findings block before
+any `CHECKS` entry, and the module imports `atomprof` by path. Rejected: an
+entry in `CHECKS`, which `check` never reaches without a findings.md;
+a list of refused attributes, elements and CSS tokens, which misses SVG's
+`href` and `xlink:href` on `<image>`, `<use>` and `<feImage>`, and CSS
+`image-set("https://...")` or an escaped `u\72l(` (principle: Make
+illegal states unrepresentable; fail fast, whose inputs pass a list of
+what is read); taking the allowlists from `overview.py`, where a
+generator change would widen its own check;
+checking only that
+a result is present, which passes a page calling mismatched runs one
+analysis; scanning the text for `http`, which trips on prose and on
+`open_with` values such as `Perfetto UI (https://ui.perfetto.dev)`.
+
+**D50. The skill.** `skills/overview/SKILL.md`, name
+`atom-profiling-overview`, says only: which runs (the user names the
+layers; run directories the layer skills wrote in this session, else the
+newest `./atomprof_runs/<layer>-*` per named layer, or directories the user
+names, listed for the user to confirm; a layer may give several runs);
+where each layer's outputs are and their format (D43); what goes on the
+page (D46); and the commands: the generator with the user's language and
+D44's `--out`, then `accept.py overview`, then the page's path. Its
+description names the request in both languages ("overview", "summary
+page", "whole performance picture", "总览", "汇总"). Each layer SKILL.md's
+last step (L1's and L2's Check step, L3's Verdict and findings section and
+its standalone venue's last step) gains one line: when two or more layers
+have run in this session, tell the user `atom-profiling-overview` can put
+them on one page. Basis: the owner's build decision on #62 (a thin skill);
+#61 Goals 1 and 6; D4 keeps a skill's script beside its SKILL.md.
+Rejected: the generator searching for runs itself, which would choose
+silently what Goal 1 has the user confirm; the generator under `tools/`,
+which holds the acceptance checker.
+
+**D51. Overview tests.** `tests/overview/`, its conftest putting
+`skills/overview`, `skills/l1-serving` and `shared` on `sys.path`, writes
+synthetic runs (an L1 with a small report-data.json and an anomaly, two L2
+runs, an L3 whose `inputs/l2_findings.md` copies one L2's findings) and
+covers: a Chinese and an English page (`lang`, `data-t` text); a layer with
+two runs; a mismatched choice; a null baseline giving `partial`; equal bytes
+for the runs in two orders; a block lacking optional keys still renders.
+`tests/tools/test_accept.py` gains a generated page that passes and one
+broken page per D49 check, check 2's twice: an inline SVG
+`<image href="https://...">`, and a `<style>` holding
+`image-set("https://...")`. Basis: #61 A2; D34. Rejected: fixtures
+copied from the acceptance runs, megabytes of traces for fields a few lines hold.
+
 ### Checker, tests, gate
 
 **D33. `tools/accept.py <layer> <run_dir>`.** Checks `REQUIRED[layer]`, then
@@ -1159,6 +1427,13 @@ It fails B3, where L2 opens the window, and B1 as ruled on #46, whose counts
 belong in the L1 findings every run, a key `accept.py` can check (principle:
 Upstream defects are measured, not blocking).
 
+For #61: no generator. The SKILL.md tells the agent to write the page by
+hand from the blocks each run. It fails the owner's build decisions on #62
+(a deterministic generator tested on synthetic runs) and #61 A2, whose
+page cases would have no code to test. A generator that only concatenates
+each findings.md into one page, with no charts and no same-analysis rule,
+fails #61 Goals 2 and 3.
+
 ## Low confidence
 
 - **D16 anomaly factor 2x over the run median.** A reporting heuristic: no
@@ -1173,6 +1448,13 @@ Upstream defects are measured, not blocking).
   per kernel and regime; no measurement fixes a band for kernels not yet
   profiled. It only decides whether the verdict is marked unconfirmed, and
   both durations are always reported.
+- **D45 a pair with no field to compare is "not checked", not a
+  mismatch.** #61 Goal 3 asks the page to say when runs may not belong,
+  judged from fields; a null field judges neither way, and #61 A4's own
+  prefill window holds one. Reading null as "may not belong" is the
+  stricter rival, and choosing between them is the owner's preference, not
+  a measurement. The page lists every pair not checked, with the null
+  field, so either reading is visible.
 
 ## Dependencies
 
@@ -1222,6 +1504,10 @@ No sync issue: this repository forks no upstream, and every ATOM interface
 used exists at `adc8f9d8e4`; atomesh 0.2.0 is built from that checkout's
 `atom/mesh` (D35).
 
+#61 needs no spike and no sync issue: the overview reads only files the
+layers already write, and every fact it rests on was read from the
+acceptance runs of #1 and #44.
+
 ## Summary
 
 **Deliverable.** One plugin, `atom-profiling`, served from this repository as
@@ -1229,13 +1515,18 @@ its own marketplace: three independent skills, a shared conventions document,
 the shared module, the scripts of each layer, `tools/accept.py`, README and
 tests. For #44: clock offsets in one ssh session, two-host merging and
 failure counts in L1, the corrected PD routing share, and L2's remote window,
-validated on a 1P1D deployment the acceptor launches (D35).
+validated on a 1P1D deployment the acceptor launches (D35). For #61: the
+fourth skill, `atom-profiling-overview`, its generator and tests,
+`atomprof.findings_block`, `accept.py overview`, and four skills in the
+plugin.
 
 **Scope and non-goals.** As #1. In addition: no installer code (D10), no
 OTLP converter (D14), no counter-measured roofline (D27), no change to
 ATOM or FlyDSL checkouts (D22, D30). For #44: as its requirement; no launch
 script in the repository (D35), no multi-host kineto merge (D38), no L3
-change.
+change. For #61: as its requirement; in addition no script on the page
+(D47), no Markdown rendering (D46), no change to any findings block (D42
+only reads them).
 
 **Change per file.**
 
@@ -1263,6 +1554,13 @@ change.
 | `tests/l1_serving/`, `tests/tools/`, `tests/shared/` | counts on synthetic logs and records; two-host merge under `-k skew`; findings fixtures gain `e2e.failures`; the PD split test's routing follows D15 on both paths | T7 |
 | `skills/l2-forward-step/l2_window.py`, SKILL.md, `recipes.md`; `shared/atomprof.py` `REQUIRED["l2"]` | D39 | T8 |
 | `tests/l2_forward_step/test_l2_window.py`, `tests/tools/` | remote window through the fake ssh against the stub server; findings fixtures gain `capture.host` | T8 |
+| `shared/atomprof.py` `findings_block`, `read_findings` | D42 | T9 |
+| `skills/overview/overview.py` | D43-D48 | T9 |
+| `tests/overview/`, `tests/shared/test_atomprof.py` | D51; `findings_block` on a block `read_findings` rejects | T9 |
+| `tools/accept.py`, `tests/tools/test_accept.py` | D49, D51 | T10 |
+| `skills/overview/SKILL.md` | D50 | T10 |
+| `skills/l1-serving/SKILL.md`, `skills/l2-forward-step/SKILL.md`, `skills/l3-kernel-pipeline/SKILL.md` | D50: the overview line in each last step; D45: L2's Inflation step copies `baseline_forward_ms` unrounded | T10 |
+| `.claude-plugin/marketplace.json`, `README.md` | D1: `./skills/overview` listed, the overview in the plugin description and the skill table | T10 |
 
 **Tasks.** Each is one PR; estimates are weighted lines (rules.md).
 
@@ -1276,6 +1574,8 @@ change.
 | T6 clock offsets | none | `pytest tests -q -k skew` selects the offset tests and passes; `clock_offset("decode-node")` on node-39 within 1 ms of 0, no warning | 50 | 60 |
 | T7 L1 on PD | T6 | B1 and B2 on the D35 deployment: `accept.py l1` exits 0, the findings show both instances, a KV wait, offsets for `prefill-node` and `decode-node`, and the counts; on spike #46's `agent_scratch/46/r7/block128-timeout120.1` in the main checkout (git-ignored; `decode.log`, `aiperf/logs/aiperf.log`, `aiperf/profile_export.jsonl`), counts 2, 15 and 0; B4 | 120 | 100 |
 | T8 remote L2 window ([#37](https://github.com/jgong5/atom_profiling_skills/issues/37)) | T6 | B3: `accept.py l2` exits 0 for a decode and a prefill window, each `capture.host` its alias; the PR records how many runs each took (D41) | 130 | 90 |
+| T9 overview generator | none | #61 A2's page cases pass: a Chinese and an English page, a layer with two runs, a choice reported as `mismatch`; and `overview.py` on #1's three runs writes a page with result `one` | 450 | 250 |
+| T10 overview skill, checker and plugin | T9 | #61 A1 lists four skills; #61 A3 and A4: `accept.py overview` exits 0 on the pages an agent following the skill wrote, A3's result `one` | 200 | 100 |
 
 **Acceptance trace.**
 
@@ -1297,3 +1597,13 @@ change.
 | #44 B5 | S7; D34, D40; T6-T8 |
 | #44 Goal 1 real PD, Goal 2 simulated hosts | S8-S10; D35, D36, D39 |
 | #44 Goal 3 remote window, Goal 4 clock skew | S10, S11; D9, D38-D40 |
+| #61 Goal 1 the skill and choosing runs | S12, S13; D44, D50; T9, T10 |
+| #61 Goal 2 self-contained page and its contents | S12; D42, D43, D46, D47, D49 (check 2); T9 |
+| #61 Goal 3 same analysis | S12-S14; D45, D49 (check 4); T9 |
+| #61 Goal 4 language | D48, D49 (check 5); T9 |
+| #61 Goal 5 overview run directory, `inputs.json`, relative links | S12; D44; T9 |
+| #61 Goal 6 discovery | S15; D50; T10 |
+| #61 A1 four skills | S7; D1, D50; T10 |
+| #61 A2 tests | S7, S14; D51; T9, T10 |
+| #61 A3 #1's runs, Chinese, one analysis | S12; D42, D45, D49; T10 |
+| #61 A4 #44's runs, English, two L2 instances | S13; D45, D47, D49; T10 |
