@@ -45,7 +45,7 @@ ENV = {"HF_TOKEN": "<redacted>", "PATH": "/bin", "ATOM_PROFILER_RECORD_SHAPES": 
        "ATOM_PROFILER_TIMEOUT": "1"}
 L2 = {
     "layer": "l2",
-    "capture": {"instance": "inst", "window": {"seconds": 4}, "polluted_interval": [T0, T0 + 9],
+    "capture": {"instance": "inst", "host": "node-39", "window": {"seconds": 4}, "polluted_interval": [T0, T0 + 9],
                 "server_profiler_flags": {}, "server_pid": 1234, "server_env": ENV,
                 "inflation": 1.02, "l1_baseline_forward_ms": 11.5},
     "ranks": [{"rank": r, "trace": TRACE.format(r)} for r in (0, 1)],

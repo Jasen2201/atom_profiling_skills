@@ -14,12 +14,14 @@ gathering.
   holds one `{trace_dir, elapsed}` per engine core (DP times PP of them,
   or DP times TP under `--enable-dp-attention`), each naming that core's
   rank 0 directory only; `elapsed` is rank 0's export time in seconds.
-- `server_pid`, `tp`, `dp`, `pp`, `dcp`: from the server's command line;
-  `rank_dirs`: the rank directories waited on.
+- `server_pid` (null in remote mode), `tp`, `dp`, `pp`, `dcp`: from the
+  server's command line; `rank_dirs`: the rank directories waited on.
 - `capture`: the findings block's `capture`, with `inflation` and
   `l1_baseline_forward_ms` null for the skill to fill. Times are Unix
-  microseconds: `window` from the start answer to the stop request,
-  `polluted_interval` from the stop request to its answer.
+  microseconds on this host's clock: `window` from the start answer to the
+  stop request, `polluted_interval` from the stop request to its answer.
+  `host` is the server's ssh host, or this host's name; `clock_offset` is
+  `atomprof.clock_offset` of that host, taken before the window.
 - `intrusion`: the `intrusions` entry, from the start request to the stop
   answer.
 - `ranks`: `{rank, trace}` per gathered trace, paths relative to

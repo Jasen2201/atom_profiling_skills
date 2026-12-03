@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Open one torch-profiler window on a local ATOM server and gather each rank's trace.
+"""Open one torch-profiler window on an ATOM server and gather each rank's trace.
 
     l2_window.py <base_url> --run-dir DIR [--seconds N] [--pid PID]
+    l2_window.py <base_url> --run-dir DIR [--seconds N] --host H --profiler-dir P
+                 --cmdline SRC --environ SRC
 
 POSTs `/start_profile`, sleeps N seconds (3-5), POSTs `/stop_profile`, and
 writes `<run_dir>/artifacts/l2_window.json`: the Unix-ns time each request
@@ -10,24 +12,35 @@ gives (`capture`, `ranks`, `intrusion`). The polluted interval is
 [stop sent, stop answered]. It fails when the stop response names no
 `trace_dir`.
 
-The server is the process listening on the URL's port (or `--pid`). Its
-`/proc/<pid>/cmdline` is parsed with ATOM's `EngineArgs.add_cli_args`, as
+Local mode: the server is the process listening on the URL's port (or
+`--pid`), on this host; its `/proc/<pid>/cmdline` and `environ` are read,
+and the profiler root is the parent of a returned `trace_dir`.
+
+Remote mode (`--host`): the server runs on ssh host H, whatever the URL
+resolves to. `--cmdline` and `--environ` are copies of its `/proc` files
+(NUL-separated), each a local path or `host:path`, fetched into
+`<run_dir>/inputs/`; `--profiler-dir` is its `--torch-profiler-dir` as a
+path on H. H's clock offset is taken before the window, and trace mtimes,
+stamped by H's clock, are compared against the start request plus it.
+
+The command line is parsed with ATOM's `EngineArgs.add_cli_args`, as
 `api_server.py` builds its parser, for TP, DP and PP; those give the rank
-directories `ModelRunner.__init__` creates under the profiler root (the
-parent of a returned `trace_dir`); under `--enable-dp-attention` each TP
-rank is its own DP rank, with TP 1. The script then waits, up to the
-server's `ATOM_PROFILER_TIMEOUT` (300 s by default), until each rank
-directory holds a `*_ts_*.pt.trace.json.gz` written after the start
-request with no `.json` of the same stem beside it (ATOM gzips the
-`.json` and only then removes it), and copies the newest such file into
-`<run_dir>/inputs/<instance>/<rank_dir>/`.
+directories `ModelRunner.__init__` creates under the profiler root; under
+`--enable-dp-attention` each TP rank is its own DP rank, with TP 1. The
+script then polls the rank directories with one `find` (over ssh in remote
+mode), up to the server's `ATOM_PROFILER_TIMEOUT` (300 s by default), until
+each holds a `*_ts_*.pt.trace.json.gz` written after the start request with
+no `.json` of the same stem beside it (ATOM gzips the `.json` and only then
+removes it), and fetches the newest such file into
+`<run_dir>/inputs/<H or host_port>/<rank_dir>/`.
 """
 
 import argparse
 import json
 import os
-import shutil
+import shlex
 import socket
+import subprocess
 import sys
 import time
 import urllib.error
@@ -36,9 +49,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "shared"))
-from atomprof import redact_env  # noqa: E402
+import atomprof  # noqa: E402
 
-TRACE = "*_ts_*.pt.trace.json.gz"
+TRACES = "*_ts_*.pt.trace.json*"  # a finished `.gz` and the `.json` still being gzipped
 
 
 def listener_pid(port):
@@ -64,7 +77,9 @@ def server_args(cmdline):
     from atom.model_engine.arg_utils import EngineArgs
     from atom.utils.arg_parser import FlexibleArgumentParser
 
-    start = next((i + 1 for i, a in enumerate(cmdline) if "api_server" in a), None)
+    # `atom.entrypoints.openai_server` is the backward-compatible entry to api_server
+    start = next((i + 1 for i, a in enumerate(cmdline)
+                  if "api_server" in a or "openai_server" in a), None)
     if start is None:
         raise SystemExit(f"not an ATOM API server command line: {' '.join(cmdline)}")
     parser = FlexibleArgumentParser()
@@ -101,11 +116,20 @@ def post(url, timeout):
     return {"sent_ns": sent, "answered_ns": answered, "status": status, "body": body}
 
 
-def finished_trace(rank_dir, since_ns):
-    """Newest finished trace in `rank_dir` written after `since_ns`, or None."""
-    new = [p for p in rank_dir.glob(TRACE)
-           if p.stat().st_mtime_ns > since_ns and not p.with_suffix("").exists()]
-    return max(new, key=lambda p: p.stat().st_mtime_ns, default=None)
+def list_traces(host, dirs):
+    """{path: mtime ns} of the trace files in `dirs`, on ssh `host` or locally (None)."""
+    find = ["find", *map(str, dirs), "-maxdepth", "1", "-name", TRACES, "-printf", r"%T@ %p\n"]
+    argv = [*atomprof.SSH, host, shlex.join(find)] if host else find
+    out = subprocess.run(argv, capture_output=True, text=True).stdout  # a missing dir is no trace yet
+    return {path: int(float(t) * 1e9)
+            for t, _, path in (line.partition(" ") for line in out.splitlines())}
+
+
+def finished_trace(listing, rank_dir, since_ns):
+    """Newest finished trace of `listing` in `rank_dir` with mtime after `since_ns`, or None."""
+    new = [p for p, t in listing.items() if p.endswith(".gz") and t > since_ns
+           and os.path.dirname(p) == str(rank_dir) and p[:-3] not in listing]
+    return max(new, key=listing.get, default=None)
 
 
 def main(argv=None):
@@ -114,24 +138,36 @@ def main(argv=None):
     p.add_argument("--run-dir", required=True, type=Path)
     p.add_argument("--seconds", type=float, default=4, help="window length, 3-5 s (default 4)")
     p.add_argument("--pid", type=int, help="server pid (default: the process on the URL's port)")
+    p.add_argument("--host", help="ssh host the server runs on (remote mode)")
+    p.add_argument("--profiler-dir", help="remote: the server's --torch-profiler-dir on --host")
+    p.add_argument("--cmdline", help="remote: copy of the server's /proc/<pid>/cmdline, path or host:path")
+    p.add_argument("--environ", help="remote: copy of the server's /proc/<pid>/environ, path or host:path")
     a = p.parse_args(argv)
     if not 3 <= a.seconds <= 5:
         p.error("--seconds must be 3 to 5")
+    remote = (a.host, a.profiler_dir, a.cmdline, a.environ)
+    if any(remote) and not all(remote):
+        p.error("remote mode needs --host, --profiler-dir, --cmdline and --environ")
     url = urlsplit(a.base_url)
-    # ponytail: local servers only; a remote server's traces take the existing-traces path.
-    addr = socket.gethostbyname(url.hostname)
-    if not (addr.startswith("127.") or addr == socket.gethostbyname(socket.gethostname())):
-        p.error(f"{url.hostname} is not this host; gather a remote server's traces by hand")
-    pid = a.pid or listener_pid(url.port or 80)
-    if pid is None:
-        p.error(f"no process listens on port {url.port}; pass --pid")
-    proc = Path(f"/proc/{pid}")
-    args = server_args((proc / "cmdline").read_bytes().decode().split("\0")[:-1])
+    if a.host:
+        pid = None
+        cmdline, environ = (f.read_bytes() for f in atomprof.fetch([a.cmdline, a.environ], a.run_dir))
+    else:
+        addr = socket.gethostbyname(url.hostname)
+        if not (addr.startswith("127.") or addr == socket.gethostbyname(socket.gethostname())):
+            p.error(f"{url.hostname} is not this host; name its ssh host with --host")
+        pid = a.pid or listener_pid(url.port or 80)
+        if pid is None:
+            p.error(f"no process listens on port {url.port}; pass --pid")
+        proc = Path(f"/proc/{pid}")
+        cmdline, environ = (proc / "cmdline").read_bytes(), (proc / "environ").read_bytes()
+    args = server_args(cmdline.decode().split("\0")[:-1])
     if args.torch_profiler_dir is None:
-        p.error(f"pid {pid} runs without --torch-profiler-dir; its window would write no trace")
-    env = dict(kv.split("=", 1) for kv in (proc / "environ").read_bytes().decode().split("\0") if "=" in kv)
+        p.error("the server runs without --torch-profiler-dir; its window would write no trace")
+    env = dict(kv.split("=", 1) for kv in environ.decode().split("\0") if "=" in kv)
     timeout = float(env.get("ATOM_PROFILER_TIMEOUT", 300))
     names = rank_dirs(args)
+    offset = atomprof.clock_offset(a.host)
 
     instance = url.netloc
     out = a.run_dir / "artifacts" / "l2_window.json"
@@ -152,12 +188,12 @@ def main(argv=None):
     time.sleep(a.seconds)
     record["stop"] = stop = post(f"{base}/stop_profile", timeout + 60)
     record["capture"] = {
-        "instance": instance,
+        "instance": instance, "host": offset["host"], "clock_offset": offset,
         "window": {"start_us": start["answered_ns"] // 1000, "end_us": stop["sent_ns"] // 1000,
                    "seconds": a.seconds},
         "polluted_interval": [stop["sent_ns"] // 1000, stop["answered_ns"] // 1000],
         "server_profiler_flags": {k: v for k, v in env.items() if k.startswith("ATOM_PROFILER_")},
-        "server_pid": pid, "server_env": redact_env(env),
+        "server_pid": pid, "server_env": atomprof.redact_env(env),
         "inflation": None, "l1_baseline_forward_ms": None}  # the skill fills these from L1
     record["intrusion"] = {"kind": "window", "start_us": start["sent_ns"] // 1000,
                            "end_us": stop["answered_ns"] // 1000,
@@ -167,26 +203,34 @@ def main(argv=None):
     dirs = [t.get("trace_dir") if isinstance(t, dict) else None for t in traces or [None]]
     if stop["status"] != 200 or None in dirs:
         raise SystemExit(f"/stop_profile answered {stop['status']} without a trace_dir: {stop['body']}")
-    roots = {(proc / "cwd").resolve() / Path(d).parent for d in dirs}
-    if len(roots) > 1:
-        raise SystemExit(f"engine cores name different profiler roots: {sorted(map(str, roots))}")
-    root = roots.pop()
+    if a.host:  # a returned trace_dir is a path in the server's file system, not H's
+        root = Path(a.profiler_dir)
+    else:
+        roots = {(proc / "cwd").resolve() / Path(d).parent for d in dirs}
+        if len(roots) > 1:
+            raise SystemExit(f"engine cores name different profiler roots: {sorted(map(str, roots))}")
+        root = roots.pop()
 
+    # a trace's mtime is stamped by the server host's clock
+    since_ns = start["sent_ns"] + round(offset["offset_us"] * 1000)
     deadline, found = time.monotonic() + timeout, {}
     while True:
+        listing = list_traces(a.host, [root / n for n in names if n not in found])
         for n in names:
-            trace = found.get(n) or finished_trace(root / n, start["sent_ns"])
+            trace = found.get(n) or finished_trace(listing, root / n, since_ns)
             if trace:
                 found[n] = trace
         if len(found) == len(names) or time.monotonic() > deadline:
             break
         time.sleep(1)
     record["ranks"] = []
+    gathered = a.run_dir / "inputs" / (a.host or instance.replace(":", "_"))
     for n in (n for n in names if n in found):
-        src = found[n]
-        dest = a.run_dir / "inputs" / instance.replace(":", "_") / n / src.name
+        # fetch lands every file of a host at one path; ranks share base names, so move each first
+        got = atomprof.fetch(f"{a.host}:{found[n]}" if a.host else found[n], a.run_dir)[0]
+        dest = gathered / n / got.name
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
+        got.rename(dest)
         record["ranks"].append({"rank": n, "trace": str(dest.relative_to(a.run_dir))})
     save()
     missing = [n for n in names if n not in found]
