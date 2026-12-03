@@ -140,3 +140,45 @@ def test_rank_dirs_from_the_server_command_line(flags, names):
                "--host", "0.0.0.0", "--server-port", "8000", *flags,
                "--torch-profiler-dir", "/tmp/tp"]
     assert l2_window.rank_dirs(l2_window.server_args(cmdline)) == names
+
+
+def test_remote_window_gathers_each_rank_under_the_host(server, fake_ssh, tmp_path):
+    skew = 5 * 10**9  # the server host's clock runs 5 s ahead of this one
+    fake_ssh(skew)
+    log = tmp_path / "remote_log"
+    write(log / "cmdline", "\0".join(
+        ["python3", "-m", "atom.entrypoints.openai_server", "--model", "/data/m", "-tp", "2",
+         "--torch-profiler-dir", "/workspace/profiler", ""]))
+    write(log / "environ", "ATOM_PROFILER_TIMEOUT=30\0HF_TOKEN=hf_secret\0")
+    rank1 = server.root / "rank_1" / GZ
+    # Finished 1 s before the window by the server's clock, so after its start by this one.
+    write(rank1.with_name("m_ts_20261202_090000_000.pt.trace.json.gz"), "old 1",
+          time.time_ns() + skew - 10**9)
+
+    def on_stop():
+        write(server.root / "rank_0" / GZ, "rank 0 trace", time.time_ns() + skew)
+        write(rank1, "half written", time.time_ns() + skew)
+        write(rank1.with_suffix(""), "{}", time.time_ns() + skew)
+
+        def finish():
+            write(rank1, "rank 1 trace", time.time_ns() + skew)
+            rank1.with_suffix("").unlink()
+        threading.Timer(1.5, finish).start()
+        return [{"trace_dir": "/workspace/profiler/rank_0", "elapsed": 0.1}]
+
+    server.on_stop = on_stop
+    l2_window.main([server.url, "--run-dir", str(server.run_dir), "--seconds", "3",
+                    "--host", "decode-node", "--profiler-dir", str(server.root),
+                    "--cmdline", f"decode-node:{log}/cmdline", "--environ", f"{log}/environ"])
+
+    window = json.loads((server.run_dir / "artifacts" / "l2_window.json").read_text())
+    assert window["ranks"] == [{"rank": f"rank_{r}", "trace": f"inputs/decode-node/rank_{r}/{GZ}"}
+                               for r in (0, 1)]
+    for r in (0, 1):
+        assert (server.run_dir / window["ranks"][r]["trace"]).read_text() == f"rank {r} trace"
+    assert (server.run_dir / "inputs" / "decode-node" / "cmdline").exists()
+    cap = window["capture"]
+    assert (cap["host"], cap["server_pid"], window["tp"]) == ("decode-node", None, 2)
+    assert abs(cap["clock_offset"]["offset_us"] - skew / 1000) < 1000
+    assert cap["server_env"]["HF_TOKEN"] == "<redacted>"
+    assert cap["server_profiler_flags"] == {"ATOM_PROFILER_TIMEOUT": "30"}

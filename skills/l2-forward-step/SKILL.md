@@ -22,7 +22,8 @@ server.
 Ask for whatever the user or the task has not named:
 
 - the instance: its base URL (`http://<host>:<port>`), from L1's
-  `l2_handoff.instance` when L1 ran;
+  `l2_handoff.instance` when L1 ran, and the ssh host it runs on, from
+  `l2_handoff.host` (none: this host);
 - the step regime to read (`prefill`, `decode`, `eager_decode`, with batch
   size and context), from `l2_handoff.step_regime`;
 - L1's `l2_handoff.baseline_forward_ms`, for the inflation;
@@ -40,10 +41,9 @@ Read the section of a format before reading a file in it.
    - Ask the user before opening the window, unless the task already
      authorises it: the window slows the server while it lasts and while
      each rank exports its trace.
-   - The server must run on this host with `--torch-profiler-dir`. Do not
+   - The server must run with `--torch-profiler-dir`. Do not
      ask for a relaunch with `ATOM_PROFILER_*` shape, stack or memory
-     flags: they cost host time on every step. A server on another host:
-     ask the user to open the window and name the traces, then step 3.
+     flags: they cost host time on every step.
    - The traffic to explain must be running, in the regime L1 named; with
      no traffic the window holds no steps.
    - Run `python3 <skill-dir>/l2_window.py <base_url> --run-dir <run_dir>
@@ -56,6 +56,13 @@ Read the section of a format before reading a file in it.
      start request, and copies each into
      `inputs/<host>_<port>/<rank_dir>/`. It writes
      `artifacts/l2_window.json` (`<recipes>`) as soon as the window closes.
+   - A server on another host (`l2_handoff.host`, or one the user names):
+     add `--host <ssh host> --profiler-dir <its --torch-profiler-dir, as a
+     path on that host> --cmdline <SRC> --environ <SRC>`, each SRC a copy
+     of the server's `/proc/<pid>/cmdline` or `environ`, local or
+     `host:path`; ask the user for any of them not named. It runs every
+     remote step over `atomprof.SSH`, takes the host's clock offset before
+     the window, and gathers into `inputs/<ssh host>/<rank_dir>/`.
    - On failure it exits 1 with the reason. "without a trace_dir": the
      server has no profiler directory; nothing was captured. "no finished
      trace ... for: <ranks>": those ranks did not export in time; say which
@@ -66,8 +73,8 @@ Read the section of a format before reading a file in it.
    `dp<d>_tp<t>`, `pp<p>_...`), the newest `*_ts_*.pt.trace.json.gz`, or
    the files the user named, into `inputs/<host or instance>/<rank_dir>/`;
    a profiler directory keeps earlier windows, so never copy it whole. For
-   `host:path` sources, list each rank directory over
-   `ssh -o BatchMode=yes <host> ls -t <dir>` and `fetch` the newest file,
+   `host:path` sources, list each rank directory over `atomprof.SSH`
+   (`ssh -o BatchMode=yes <host> ls -t <dir>`) and `fetch` the newest file,
    then move it under its rank directory. Ask for TP, DP and PP when the
    rank directories do not show them all.
 4. **Rank x step table.** From `<run_dir>`, run `python3
@@ -78,7 +85,10 @@ Read the section of a format before reading a file in it.
    is more than 10% over the cross-rank median is a straggler; `wait_ms`
    is how much longer a rank waited in its collectives than the fastest
    rank at the same step; `dummy_share` is the fraction of a rank's steps
-   that were DP dummies.
+   that were DP dummies. When no step is of the instance's kind (a decode
+   instance running no request, a prefill one idle, as under KV
+   backpressure on a disaggregated deployment), say so in findings and
+   open a new window in a new run directory while the load runs.
 5. **Breakdown.** Run `l2_steps.py <trace>... --breakdown <rank> --kind
    <kind> > artifacts/l2_breakdown_<rank>.json`, `<kind>` the
    regime's label prefix, for rank 0 (`rank_0`, `dp0_tp0`); with a
@@ -94,6 +104,8 @@ Read the section of a format before reading a file in it.
      server's environment through `redact_env()`, with
      `server_profiler_flags` its `ATOM_PROFILER_*` names. Cross-check them
      with `l2_steps.py`'s `input_dims`: `true` means shapes were recorded.
+     `host` is the server's host: the ssh host in remote mode, this host
+     locally, and for existing traces the host they came from.
      For existing traces, `window`, `polluted_interval` and `server_pid`
      are null, `server_env` null unless the user gives it, and
      `server_profiler_flags` is `{"record_shapes": <input_dims>}`.

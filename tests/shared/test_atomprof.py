@@ -35,7 +35,7 @@ GOOD = {
     },
     "l2": {
         "layer": "l2",
-        "capture": {"instance": "127.0.0.1:8000", "window": {"seconds": 4},
+        "capture": {"instance": "127.0.0.1:8000", "host": "node-39", "window": {"seconds": 4},
                     "polluted_interval": [1.0, 2.0], "server_profiler_flags": {},
                     "server_pid": 1234, "server_env": {"HF_TOKEN": "<redacted>"},
                     "inflation": 1.02, "l1_baseline_forward_ms": 11.5},
@@ -189,6 +189,7 @@ def _broken(layer, edit):
      ["timeline: NoneType, expected str", "viewers: expected a list"]),
     (_broken("l2", lambda b: b["intrusions"][0].update(kind="peek")),
      ["intrusions[0].kind: 'peek' is not one of ['collection', 'download', 'install', 'window']"]),
+    (_broken("l2", lambda b: b["capture"].pop("host")), ["capture.host: missing"]),
     (_broken("l2", lambda b: b["capture"].update(polluted_interval="1-2")),
      ["capture.polluted_interval: str, expected list or null"]),
     (_broken("l3", lambda b: b["directions"].append({"text": "x"})),
