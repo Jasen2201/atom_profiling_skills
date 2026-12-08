@@ -11,7 +11,7 @@
 -- Series: atom_agentx_minute (60 s bins), atom_agentx_10s (10 s bins),
 -- atom_agentx_series(bin_s) for any width; per decode node / PP stage:
 -- atom_agentx_decode_minute, atom_agentx_pdsend_minute. Window numbers:
--- atom_agentx_summary. Sessions: atom_agentx_turn, atom_agentx_gap_buckets,
+-- atom_agentx_summary, per PP stage atom_agentx_pdsend_stage. Sessions: atom_agentx_turn, atom_agentx_gap_buckets,
 -- atom_agentx_session; slow decode nodes: atom_agentx_decode_node_gap.
 -- Detector: atom_agentx_rule, atom_agentx_collapse_minute,
 -- atom_agentx_collapse, atom_agentx_chain.
@@ -305,6 +305,23 @@ SELECT bin, CAST(part AS INT) AS stage,
   (max(iif(metric = 'pd_busy_l', value, NULL)) + max(iif(metric = 'pd_write_l', value, NULL))) / atom_agentx_pd_send_workers() AS util,
   max(iif(metric = 'stage_compute', value, NULL)) AS device_compute
 FROM b GROUP BY bin, part ORDER BY bin, stage;
+
+-- Per PP stage, window means (ratios of means): pd-send sends/s, queue / write
+-- ms per send, pool utilization; the verdict compares queue with write per stage.
+CREATE PERFETTO TABLE atom_agentx_pdsend_stage(
+  stage LONG, sends_per_s DOUBLE, queue_ms DOUBLE, write_ms DOUBLE, util DOUBLE
+) AS
+WITH pm AS (
+  SELECT metric, part, sum(value * dur) / sum(dur) AS v FROM _atom_ax_iv
+  WHERE metric IN ('pd_queue_l', 'pd_write_l', 'pd_busy_l', 'pd_sends') GROUP BY track_id
+),
+mp AS (SELECT metric, part, sum(v) AS v FROM pm GROUP BY metric, part)
+SELECT CAST(part AS INT) AS stage,
+  max(iif(metric = 'pd_sends', v, NULL)) AS sends_per_s,
+  1000 * max(iif(metric = 'pd_queue_l', v, NULL)) / max(iif(metric = 'pd_sends', v, NULL)) AS queue_ms,
+  1000 * max(iif(metric = 'pd_write_l', v, NULL)) / max(iif(metric = 'pd_sends', v, NULL)) AS write_ms,
+  (max(iif(metric = 'pd_busy_l', v, NULL)) + max(iif(metric = 'pd_write_l', v, NULL))) / atom_agentx_pd_send_workers() AS util
+FROM mp GROUP BY part ORDER BY stage;
 
 -- Window means (ratios of means), one row: the numbers of the card's
 -- 'AgentX handoff' section. inflight = the client's time-weighted mean;

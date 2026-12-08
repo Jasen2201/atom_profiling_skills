@@ -24,6 +24,7 @@
       ],
       "skills": [
         "./skills/l1-serving",
+        "./skills/sysprof",
         "./skills/l2-forward-step",
         "./skills/l3-kernel-pipeline",
         "./skills/overview"

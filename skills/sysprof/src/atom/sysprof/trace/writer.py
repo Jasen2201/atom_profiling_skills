@@ -19,6 +19,7 @@ cross nodes (Perfetto drops flows that cross files).
 from __future__ import annotations
 
 import gzip
+import os
 import struct
 from collections.abc import Iterable, Mapping
 from typing import IO, Self
@@ -105,13 +106,23 @@ def _ann_value(v) -> bytes | None:
 ArgValue = int | float | str | bool
 
 
+def discard(path: str) -> None:
+    """What a failed writer of <path> leaves: remove its <path>.tmp."""
+    if path != os.devnull and os.path.exists(f"{path}.tmp"):
+        os.unlink(f"{path}.tmp")
+
+
 class TraceWriter:
     def __init__(self, path: str):
-        # The writer owns the file until close() / __exit__.
-        if path.endswith(".gz"):
-            self._f: IO[bytes] = gzip.open(path, "wb", compresslevel=6)  # noqa: SIM115
-        else:
-            self._f = open(path, "wb")  # noqa: SIM115
+        # The writer owns <path>.tmp until close() renames it; an earlier <path> goes first, so a failed run leaves none.
+        self.path, self._tmp = path, (path if path == os.devnull else f"{path}.tmp")
+        for old in ([] if path == os.devnull else [path, f"{path}.partial"]):
+            if os.path.lexists(old):
+                os.unlink(old)
+        self._raw: IO[bytes] = open(self._tmp, "wb")  # noqa: SIM115
+        # the gzip header names the final file, not the .tmp
+        self._f: IO[bytes] = (gzip.GzipFile(os.path.basename(path), "wb", 6, self._raw) if path.endswith(".gz")
+                              else self._raw)
         self._uuid = 0
         self._names: dict[str, int] = {}
         self._ann: dict[str, int] = {}
@@ -127,14 +138,31 @@ class TraceWriter:
         self._f.write(b"\x0a" + _varint(len(data)) + data)
         self.packets += 1
 
-    def close(self) -> None:
+    def close(self, partial: bool = False) -> None:
+        """<path>.tmp -> <path>; partial (the export lost data): -> <path>.partial, never <path>."""
+        if self._raw.closed:
+            return
         self._f.close()
+        self._raw.close()
+        if self._tmp != self.path:
+            os.replace(self._tmp, f"{self.path}.partial" if partial else self.path)
+
+    def abort(self) -> None:
+        """A failed export: close and remove <path>.tmp."""
+        try:
+            self._f.close()
+        finally:
+            self._raw.close()
+            discard(self.path)
 
     def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc) -> None:
-        self.close()
+        if exc[0] is None:
+            self.close()
+        else:
+            self.abort()
 
     # -- clocks ----------------------------------------------------------------
     def clock_identity(self, ts_ns: int) -> None:

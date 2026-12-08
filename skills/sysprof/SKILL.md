@@ -81,8 +81,10 @@ $SP import-headbench <bench out dir> out.pftrace    # a CPU head bench run
 ```
 
 All nodes go into ONE trace (pids namespaced per node), so cross-node flows
-work. Keep detail cuts at about 120 s: export plus card then takes about 4-5
-minutes at 8 cores.
+work. The trace takes its name only when complete: an export that lost data
+(export problems) exits non-zero and leaves `<out>.partial`, a failed one
+leaves nothing. Keep detail cuts at about 120 s: export plus card then takes
+about 4-5 minutes at 8 cores.
 
 ## (iii) Read it
 
@@ -128,6 +130,21 @@ read from the run itself unless `--ceiling` is given. A point whose GPU
 queues were evicted by the KFD driver for more than 1% of the window is
 marked INVALID. `--register` maps failing criteria to rows of a Markdown
 register of levers.
+
+The hand-off is the limiting role only when finished requests hold over a
+quarter of the producer's KV pool while its kv gate is closed (that gate
+dominant at least a quarter of the window), or a decode parks over 5% of its
+resident seats on P->D loads. Requests parked on a Store load take seats but
+are not hand-off requests: they are their own criterion (S10, Store-load
+seats); the hand-off's part of the kv gate is S11, with its hold per finished
+request split on the page. The floor (P4) and each gate's loss below it (S5,
+S10, S11) are counted once. V3 (usable Store, the plan x the smallest pool's
+fill ratio, below 0.95 of the plan) and V4 (stranded Store objects) are
+validity flags: they mark a confound, never a lever. A trace whose import
+lacks the producer or decode metrics its point.json has is not judged
+(re-import), nor one whose kv gate dominates without the held-KV tracks the
+hand-off rule reads. Each page records the verdict version and a digest of
+the package source.
 
 ## Rules
 

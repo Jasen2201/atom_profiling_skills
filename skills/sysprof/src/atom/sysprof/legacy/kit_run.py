@@ -24,6 +24,9 @@ Sources (all optional except sweep.json and the point's point.json):
 - GC pauses (``atom:gc_pause_seconds``): from the scrape when the whitelist
   keeps them, else from the campaign's GC probe snapshots
   (``<perf>/drivers/gcprobe/<run>-<point>-<offset>.txt``).
+- ``store_check_actual.{json,txt}`` / ``store_check.{json,txt}``: the Store's planned,
+  came-up and usable capacity (usable: the smallest per-rank pool x the ranks, since
+  a hit is the shortest per-rank prefix) -> an ``atom.store_capacity`` instant.
 - ``points/<point>/profile_export.jsonl``: aiperf per-request records ->
   request lanes (request slice with a TTFT child).
 - ``router/router.log``, the point's ``aiperf.log``, the records and the sched
@@ -59,7 +62,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from atom.sysprof import CONTRACT
-from atom.sysprof.trace.writer import TraceWriter, node_pid
+from atom.sysprof.trace.writer import TraceWriter, discard, node_pid
 
 S = 1_000_000_000
 VIRT_PID0 = 4_190_000  # virtual (non-OS) processes per node, below 2**22
@@ -98,6 +101,54 @@ _CONTRACT_ROLE = {
 
 def _ns(t: float) -> int:
     return round(t * S)
+
+
+_STORE_TXT = re.compile(r"came up with ([\d,.]+) of ([\d,.]+) GiB planned; usable ([\d,.]+) GiB, set by pool (\d+) "
+                        r"\(([\d,.]+) of ([\d,.]+) GiB\)")
+_STORE_PLAN_TXT = re.compile(r"Store check: ([\d,.]+) GiB in all")
+
+
+def store_capacity(run: str | Path) -> dict:
+    """The run's Store capacity: planned / came-up / usable GiB and the limiting pool, from the kit's
+    store_check_actual.json (else its .txt line), the plan from store_check.json / .txt when no actual
+    check ran; {} when the run has neither (a run without a Store)."""
+    run = Path(run)
+    out: dict = {}
+    try:
+        a = json.loads((run / "store_check_actual.json").read_text())
+        o = a.get("owners") or {}
+        if o.get("planned"):
+            lim = o.get("limiting_pool")
+            pool = (o.get("pools") or {}).get(str(lim)) if lim is not None else None
+            if isinstance(pool, dict):  # {"have": GiB, "planned": GiB} as well as [have, planned]
+                pool = [pool.get("have"), pool.get("planned")]
+            out = {"planned_gib": float(o["planned"]), "have_gib": o.get("have"), "usable_gib": o.get("usable"),
+                   "limiting_pool": lim, "source": "store_check_actual.json"}
+            if pool:
+                out["limiting_pool_gib"], out["limiting_pool_planned_gib"] = pool[0], pool[1]
+    except (OSError, ValueError, AttributeError):
+        pass
+    if not out:
+        try:
+            m = _STORE_TXT.search((run / "store_check_actual.txt").read_text(errors="replace"))
+        except OSError:
+            m = None
+        if m:
+            f = [float(x.replace(",", "")) for x in m.groups()]
+            out = {"have_gib": f[0], "planned_gib": f[1], "usable_gib": f[2], "limiting_pool": int(f[3]),
+                   "limiting_pool_gib": f[4], "limiting_pool_planned_gib": f[5], "source": "store_check_actual.txt"}
+    if not out:
+        try:
+            out = {"planned_gib": float(json.loads((run / "store_check.json").read_text())["store_gib"]),
+                   "source": "store_check.json (plan only: no actual check)"}
+        except (OSError, ValueError, KeyError, TypeError):
+            try:
+                m = _STORE_PLAN_TXT.search((run / "store_check.txt").read_text(errors="replace"))
+            except OSError:
+                m = None
+            if m:
+                out = {"planned_gib": float(m.group(1).replace(",", "")), "source": "store_check.txt (plan only: no actual check)"}
+    return {k: x for k, x in out.items() if x is not None}
 
 
 def _labels(key: str) -> tuple[str, dict[str, str]]:
@@ -257,6 +308,11 @@ class KitRunImporter:
             if k in infx:
                 args[k] = infx[k]
         w.slice(lane, _ns(self.win[0]), _ns(self.win[1]) - _ns(self.win[0]), "profiling window", args)
+        sc = store_capacity(self.run)
+        if sc:
+            w.instant(lane, _ns(self.t0), "atom.store_capacity", sc)
+            self.sources["store capacity"] = (f"{sc['source']}: planned {sc['planned_gib']:,.0f} GiB"
+                                              + (f", usable {sc['usable_gib']:,.0f}" if "usable_gib" in sc else ""))
         w.ui_state(_ns(self.win[0]), _ns(self.win[1]))  # the UI opens on the window, not the warm-up pad
         return lane
 
@@ -366,11 +422,21 @@ class KitRunImporter:
             else:
                 pending.append((es, hs))
         cgroups = {procs[h].cgroup for h in out}
+        # host pid - container pid of the pairs so far: a run of forks keeps it, so a tick
+        # that also started an unregistered process pairs by the nearest tick's offset
+        offs = sorted((e.start_ticks, h - e.ns_pid) for h, e in out.items())
         for es, hs in pending:  # same tick as a process outside the container: keep the container's
             hs = [p for p in hs if p.cgroup in cgroups]
             if len(hs) == len(es):
                 for e, p in zip(sorted(es, key=lambda e: e.ns_pid), sorted(hs, key=lambda p: p.pid)):
                     out[p.pid] = e
+            elif len(hs) > len(es) and offs:
+                tick = es[0].start_ticks
+                off = min(offs, key=lambda o: abs(o[0] - tick))[1]
+                by_pid = {p.pid: p for p in hs}
+                if all(e.ns_pid + off in by_pid for e in es):
+                    for e in es:
+                        out[e.ns_pid + off] = e
         return out
 
     # -- processes ------------------------------------------------------------
@@ -1532,8 +1598,12 @@ class KitRunImporter:
 
 
 def import_kit_run(run: str, point: str, out: str) -> list[str]:
-    imp = KitRunImporter(Path(run), point, out)
-    imp.run_all()
+    try:
+        imp = KitRunImporter(Path(run), point, out)
+        imp.run_all()
+    except BaseException:
+        discard(out)  # a failed import leaves no trace, under any name
+        raise
     imp.notes += [f"{k}: {v}" for k, v in sorted(imp.sources.items())]
     imp.notes.append(f"packets: {imp.w.packets}")
     return imp.notes

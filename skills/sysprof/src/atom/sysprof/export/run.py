@@ -374,6 +374,28 @@ def export_run(
         raise SystemExit(f"export-run: --agg-bin {agg_bin_s!r}: whole seconds that divide 60 (the per-minute ledgers)")
     bin_s = int(agg_bin_s)
     w = MergedWriter(out)
+    try:
+        n = _export(w, run, runp, point, window, pad_s, cuts, agg_on, bin_s, agg_jobs, notes)
+    except BaseException:
+        w.abort()  # a failed export leaves no trace, under any name
+        raise
+    w.close(partial=n > 0)
+    if n:
+        raise ExportIncomplete(notes, n, f"{out}.partial")
+    return notes
+
+
+class ExportIncomplete(Exception):
+    """An export that lost data (export problems): its trace is <out>.partial, never <out>."""
+
+    def __init__(self, notes: list[str], problems: int, path: str):
+        super().__init__(f"export-run: {problems} export problems: data is missing; the trace is {path}, not the output name")
+        self.notes, self.problems, self.path = notes, problems, path
+
+
+def _export(w: MergedWriter, run: str, runp: Path, point: str | None, window: tuple[float, float] | None, pad_s: float,
+            cuts: list[tuple[float, float]], agg_on: bool, bin_s: int, agg_jobs: int | None, notes: list[str]) -> int:
+    """export_run's body: everything into w (left open); the number of export problems."""
     kit = _KitPart(runp, point, w) if point else None
     full = kit.win if kit is not None else window  # the point's (uncut) window
     if kit is not None:
@@ -530,7 +552,6 @@ def export_run(
         notes.append(f"export problem: {p.note()}")
         w.instant(lane, _ns(win[0]), "sysprof.export problem",
                   {"process": p.process, "file": os.path.basename(p.path), "path": p.path, "problem": p.what})
-    w.close()
     if "slices" in totals:
         notes.append(f"aggregates: {totals['slices']} slices -> {totals['tracks']} tracks, {totals['values']} values in "
                      f"{totals['packets']} packets; worker decode {totals['decode_s']:.1f} s + sums "
@@ -538,7 +559,7 @@ def export_run(
                      f"process loop {time.perf_counter() - t_start:.1f} s; max RSS main "
                      f"{resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024} MB, a worker {totals['worker_rss_mb']} MB")
     notes.append(f"packets: {w.packets}; export problems: {len(problems)}")
-    return notes
+    return len(problems)
 
 
 def add_arguments(p: argparse.ArgumentParser) -> None:
@@ -578,6 +599,11 @@ def run_arguments(args: argparse.Namespace) -> int:
     try:
         notes = export_run(args.run, args.out, point=args.point, window=window, pad_s=args.pad, cut=cuts or None,
                            aggregate=args.aggregate, agg_bin_s=args.agg_bin, agg_jobs=args.agg_jobs)
+    except ExportIncomplete as e:  # data lost inside the export: an error, and no trace under the output name
+        for note in e.notes:
+            print(note)
+        print(e, file=sys.stderr)
+        return 1
     finally:
         signal.signal(signal.SIGTERM, old)
     for note in notes:

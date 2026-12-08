@@ -35,7 +35,7 @@ from atom.sysprof.export.process import complete_lines
 from atom.sysprof.export.tpnotes import TpNotes
 from atom.sysprof.sampling.mojo import parse as parse_mojo
 from atom.sysprof.trace.stack_samples import GC_FRAME, OFFCPU_FRAME, StackSampleStream
-from atom.sysprof.trace.writer import TraceWriter, node_pid
+from atom.sysprof.trace.writer import TraceWriter, discard, node_pid
 
 S = 1_000_000_000
 
@@ -48,6 +48,14 @@ def _short(path: str) -> str:
 
 
 def import_head_bench(out_dir: str, trace_path: str) -> list[str]:
+    try:
+        return _import_head_bench(out_dir, trace_path)
+    except BaseException:
+        discard(trace_path)  # a failed import leaves no trace, under any name
+        raise
+
+
+def _import_head_bench(out_dir: str, trace_path: str) -> list[str]:
     notes: list[str] = []
     with open(os.path.join(out_dir, "result.json")) as f:
         res = json.load(f)
