@@ -48,11 +48,14 @@ CREATE PERFETTO TABLE atom_v_gate_summary(ts LONG, gate STRING, secs DOUBLE) AS
 SELECT ts, substr(track, length('gate closed s per summary gate=') + 1) AS gate, value AS secs
 FROM _atom_v_raw WHERE track GLOB 'gate closed s per summary gate=*';
 
--- The producer's feed per interval (the intervals of stage 0) and the nearest summary.
+-- The producer's feed per interval (the intervals of stage 0), the nearest summary, context tok/s,
+-- the KV gauges (mean of the interval's two ends) and the kv_blocks gate's closed share.
 CREATE PERFETTO TABLE atom_v_feed_iv(
-  ts LONG, dt DOUBLE, tok_per_s DOUBLE, passes_per_s DOUBLE, waiting_end DOUBLE, small DOUBLE, summary_ts LONG
+  ts LONG, dt DOUBLE, tok_per_s DOUBLE, passes_per_s DOUBLE, waiting_end DOUBLE, small DOUBLE, summary_ts LONG,
+  ctx_per_s DOUBLE, kv_held DOUBLE, kv_used DOUBLE, deferred_free DOUBLE, parked_load DOUBLE, kv_closed DOUBLE,
+  finished_per_s DOUBLE
 ) AS
-WITH iv AS (SELECT ts, dt FROM atom_v_stage_iv WHERE stage = 0),
+WITH iv AS (SELECT ts, ts_prev, dt FROM atom_v_stage_iv WHERE stage = 0),
 sch AS (SELECT * FROM _atom_v_raw WHERE role = 'scheduler (engine metrics)'),
 st AS (SELECT DISTINCT ts FROM atom_v_gate_summary),
 near AS (
@@ -65,7 +68,15 @@ SELECT iv.ts, iv.dt,
   (SELECT value FROM sch WHERE sch.track = 'prefill passes/s' AND sch.ts = iv.ts) AS passes_per_s,
   (SELECT value FROM sch WHERE sch.track = 'requests_waiting' AND sch.ts <= iv.ts ORDER BY sch.ts DESC LIMIT 1) AS waiting_end,
   (SELECT value FROM sch WHERE sch.track GLOB 'prefill small-pass share*' AND sch.ts = iv.ts) AS small,
-  (SELECT sts FROM near WHERE near.ts = iv.ts AND near.k = 1) AS summary_ts
+  (SELECT sts FROM near WHERE near.ts = iv.ts AND near.k = 1) AS summary_ts,
+  (SELECT value FROM sch WHERE sch.track = 'prefill context tok/s' AND sch.ts = iv.ts) AS ctx_per_s,
+  (SELECT avg(value) FROM sch WHERE sch.track = 'kv blocks held by finished requests (share)'
+     AND sch.ts IN (iv.ts_prev, iv.ts)) AS kv_held,
+  (SELECT avg(value) FROM sch WHERE sch.track = 'kv_cache_usage_ratio' AND sch.ts IN (iv.ts_prev, iv.ts)) AS kv_used,
+  (SELECT avg(value) FROM sch WHERE sch.track = 'requests_deferred_free' AND sch.ts IN (iv.ts_prev, iv.ts)) AS deferred_free,
+  (SELECT avg(value) FROM sch WHERE sch.track = 'requests_parked_kv_load' AND sch.ts IN (iv.ts_prev, iv.ts)) AS parked_load,
+  (SELECT value FROM sch WHERE sch.track = 'admission gate closed share gate=kv_blocks' AND sch.ts = iv.ts) AS kv_closed,
+  (SELECT value FROM sch WHERE sch.track = 'requests finished/s' AND sch.ts = iv.ts) AS finished_per_s
 FROM iv ORDER BY iv.ts;
 
 -- Gates the ledger ranks (pp_inflight is the pipeline being full, not a starving gate);
@@ -80,7 +91,9 @@ UNION ALL SELECT 'kv_blocks', 4 UNION ALL SELECT 'load_parked_cap', 5 UNION ALL 
 -- and readout §5 (ramp / full / partial / starved; skipped without a summary).
 CREATE PERFETTO TABLE atom_v_feed_seg(
   ts LONG, dt DOUBLE, tok_per_s DOUBLE, passes_per_s DOUBLE, waiting_end DOUBLE, small DOUBLE,
-  dominant STRING, dominant_s DOUBLE, pp_inflight_s DOUBLE, seg_ledger STRING, seg_readout STRING
+  dominant STRING, dominant_s DOUBLE, pp_inflight_s DOUBLE, seg_ledger STRING, seg_readout STRING,
+  ctx_per_s DOUBLE, kv_held DOUBLE, kv_used DOUBLE, deferred_free DOUBLE, parked_load DOUBLE, kv_closed DOUBLE,
+  finished_per_s DOUBLE
 ) AS
 WITH g AS (
   SELECT f.ts, s.gate, s.secs, r.ord
@@ -109,7 +122,8 @@ SELECT ts, dt, tok_per_s, passes_per_s, waiting_end, small,
        WHEN small IS NULL THEN NULL
        WHEN small < 0.05 THEN 'full'
        WHEN small < 0.30 THEN 'partial'
-       ELSE 'starved' END AS seg_readout
+       ELSE 'starved' END AS seg_readout,
+  ctx_per_s, kv_held, kv_used, deferred_free, parked_load, kv_closed, finished_per_s
 FROM x ORDER BY ts;
 
 -- Decode per node and interval.

@@ -120,6 +120,23 @@ WITH p AS (
 SELECT *, row_number() OVER (PARTITION BY utid ORDER BY class_share + host_share DESC) AS rn
 FROM p ORDER BY process, rn;
 
+-- Per process: GC pauses (sysprof's gc.gen<N> slices on any of its threads) as a
+-- share of the window. Under the GIL a collection stops every thread of the process.
+CREATE PERFETTO TABLE atom_proc_gc_span(
+  upid LONG, process STRING, role STRING, stage LONG, gc DOUBLE, gen0_s DOUBLE, gen1_s DOUBLE, gen2_s DOUBLE,
+  collections LONG, threads LONG
+) AS
+WITH g AS (
+  SELECT t.upid, t.utid, sl.name, min(sl.ts + sl.dur, w.ts_end) - max(sl.ts, w.ts) AS d
+  FROM slice sl JOIN thread_track tt ON sl.track_id = tt.id JOIN thread t USING (utid), atom_window w
+  WHERE sl.name GLOB 'gc.gen*' AND sl.ts < w.ts_end AND sl.ts + sl.dur > w.ts
+)
+SELECT g.upid, p.process, p.role, p.stage, sum(g.d) * 1.0 / (SELECT dur FROM atom_window) AS gc,
+  sum(iif(g.name = 'gc.gen0', g.d, 0)) / 1e9 AS gen0_s, sum(iif(g.name = 'gc.gen1', g.d, 0)) / 1e9 AS gen1_s,
+  sum(iif(g.name = 'gc.gen2', g.d, 0)) / 1e9 AS gen2_s, count(*) AS collections, count(DISTINCT g.utid) AS threads
+FROM g LEFT JOIN atom_process p USING (upid)
+GROUP BY g.upid ORDER BY gc DESC;
+
 -- PP stages: the loops of the head, the downstream EngineCores and the stage runners.
 CREATE PERFETTO VIEW atom_pp_stage_split AS
 SELECT * FROM atom_loop_split WHERE role IN ('pp_head', 'pp_stage', 'runner') AND stage IS NOT NULL;

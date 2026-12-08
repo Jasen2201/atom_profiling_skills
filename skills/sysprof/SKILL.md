@@ -129,6 +129,19 @@ queues were evicted by the KFD driver for more than 1% of the window is
 marked INVALID. `--register` maps failing criteria to rows of a Markdown
 register of levers.
 
+The hand-off is the limiting role only when finished requests hold over a
+quarter of the producer's KV pool while its kv gate is closed (that gate
+dominant at least a quarter of the window), or a decode parks over 5% of its
+resident seats on P->D loads. Requests parked on a Store load take seats but
+are not hand-off requests: they are their own criterion (S10, Store-load
+seats); the hand-off's part of the kv gate is S11, with its hold per finished
+request split on the page. The floor (P4) and each gate's loss below it (S5,
+S10, S11) are counted once. V3 (usable Store below 0.95 of the plan) and V4
+(stranded Store objects) are validity flags: they mark a confound, never a
+lever. A trace whose import lacks the producer or decode metrics its
+point.json has is not judged (re-import). Each page records the verdict
+version and a digest of the package source.
+
 ## Rules
 
 - Never measure on a node that is running someone else's benchmark; the hook

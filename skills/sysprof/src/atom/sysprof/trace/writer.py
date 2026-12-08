@@ -19,6 +19,7 @@ cross nodes (Perfetto drops flows that cross files).
 from __future__ import annotations
 
 import gzip
+import os
 import struct
 from collections.abc import Iterable, Mapping
 from typing import IO, Self
@@ -107,11 +108,12 @@ ArgValue = int | float | str | bool
 
 class TraceWriter:
     def __init__(self, path: str):
-        # The writer owns the file until close() / __exit__.
+        # The writer owns <path>.tmp until close() renames it: a killed export leaves no file at <path>.
+        self.path, self._tmp = path, (path if path == os.devnull else f"{path}.tmp")
         if path.endswith(".gz"):
-            self._f: IO[bytes] = gzip.open(path, "wb", compresslevel=6)  # noqa: SIM115
+            self._f: IO[bytes] = gzip.open(self._tmp, "wb", compresslevel=6)  # noqa: SIM115
         else:
-            self._f = open(path, "wb")  # noqa: SIM115
+            self._f = open(self._tmp, "wb")  # noqa: SIM115
         self._uuid = 0
         self._names: dict[str, int] = {}
         self._ann: dict[str, int] = {}
@@ -128,13 +130,20 @@ class TraceWriter:
         self.packets += 1
 
     def close(self) -> None:
+        if self._f.closed:
+            return
         self._f.close()
+        if self._tmp != self.path:
+            os.replace(self._tmp, self.path)
 
     def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc) -> None:
-        self.close()
+        if exc[0] is None:
+            self.close()
+        else:  # an export that failed keeps only its <path>.tmp
+            self._f.close()
 
     # -- clocks ----------------------------------------------------------------
     def clock_identity(self, ts_ns: int) -> None:
