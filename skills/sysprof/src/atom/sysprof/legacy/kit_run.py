@@ -27,8 +27,14 @@ Sources (all optional except sweep.json and the point's point.json):
 - ``store_check_actual.{json,txt}`` / ``store_check.{json,txt}``: the Store's planned,
   came-up and usable capacity (usable: the smallest per-rank pool x the ranks, since
   a hit is the shortest per-rank prefix) -> an ``atom.store_capacity`` instant.
+- ``store-start.log`` / ``store-d<i>.log``: per Store node and NUMA node the memory
+  before the Store started (free, page cache, pinned, reserve, compaction, the owners'
+  autosize) -> one ``atom.store_start`` instant per node (``capacity.store_start_nodes``).
+- ``p/server.log`` ``[OFFLOAD-LOAD-PROF]`` lines: the Store-load path per request over
+  the point's window (``storeload.py``) -> one ``store load summary`` instant.
 - ``points/<point>/profile_export.jsonl``: aiperf per-request records ->
-  request lanes (request slice with a TTFT child).
+  request lanes (request slice with a TTFT child; the session instance and its
+  parent, ``x_correlation_id`` / ``parent_correlation_id``, for ``atom.sessions``).
 - ``router/router.log``, the point's ``aiperf.log``, the records and the sched
   csv: router / client health per second from the client's start
   (``router_client_health``, ``atom.router``).
@@ -313,6 +319,19 @@ class KitRunImporter:
             w.instant(lane, _ns(self.t0), "atom.store_capacity", sc)
             self.sources["store capacity"] = (f"{sc['source']}: planned {sc['planned_gib']:,.0f} GiB"
                                               + (f", usable {sc['usable_gib']:,.0f}" if "usable_gib" in sc else ""))
+        from atom.sysprof.capacity import store_start_nodes
+        from atom.sysprof.cli import overlay_problems
+
+        if overlay_problems():
+            self.sources["overlay"] = "; ".join(overlay_problems())
+        try:
+            starts = store_start_nodes(self.run)
+        except Exception as e:  # noqa: BLE001 - an optional source: said in the sources
+            starts, self.sources["store start"] = [], f"not read: {type(e).__name__}: {e}"
+        for a in starts:  # the Store's start logs: memory per NUMA node before it started
+            w.instant(lane, _ns(self.t0), "atom.store_start", a)
+        if starts:
+            self.sources["store start"] = f"{len(starts)} Store start logs ({', '.join(a['file'] for a in starts)})"
         w.ui_state(_ns(self.win[0]), _ns(self.win[1]))  # the UI opens on the window, not the warm-up pad
         return lane
 
@@ -1231,6 +1250,18 @@ class KitRunImporter:
         self.sources["deferred free legs"] = ", ".join(legs) if legs else "absent (kit scrape whitelist)"
         self._agentx_prefill(up, s, bool(closed))
         self._emit_quantiles(up, s, [("request_queue", "atom:request_queue_time_seconds", {})])
+        self._store_load(up)
+
+    def _store_load(self, up: int) -> None:
+        """The Store-load path per request over the point's window (storeload.py on p/server.log): one instant."""
+        from atom.sysprof import storeload
+
+        try:
+            s = storeload.analyze(self.run, self.win[0], self.win[1])
+        except Exception as e:  # noqa: BLE001 - an optional source: the summary says why
+            s = {"status": "not measured", "reason": f"storeload failed: {type(e).__name__}: {e}"}
+        storeload.write_summary(self.w, up, _ns(self.win[1]), s)
+        self.sources["store load"] = s.get("reason") or f"p/server.log [OFFLOAD-LOAD-PROF]: {s['rank_loads']:,} rank-loads"
 
     def _decode(self, n: Node, s) -> None:
         up = self.w.process(n.vpid(), f"{n.tag} · decode engine (engine metrics)", [f"node={n.tag}", "source=10 s scrape"], rank=n.idx * 1000 + 2)
@@ -1430,6 +1461,8 @@ class KitRunImporter:
                 "ttft_ms": round(float(ttft or 0), 1),
                 "latency_ms": round(float(v.get("request_latency") or 0), 1),
                 "x_request_id": md.get("x_request_id", ""),
+                "x_correlation_id": md.get("x_correlation_id") or "",  # the session instance (atom.sessions)
+                "parent_correlation_id": md.get("parent_correlation_id") or "",
                 "conversation": md.get("conversation_id", ""),
                 "turn": int(md.get("turn_index") or 0),
                 "agent_depth": int(md.get("agent_depth") or 0),

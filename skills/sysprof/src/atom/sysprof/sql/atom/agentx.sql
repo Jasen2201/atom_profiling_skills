@@ -388,9 +388,10 @@ SELECT w.ws AS window_s,
 FROM w, req;
 
 -- Sessions (aiperf records). One row per profiling request that started in the
--- window and has a TTFT; prev_* is the previous turn of its conversation
--- (warm-up included) when that turn is turn - 1 and ended before this one
--- started (sub-agent turns that overlap their parent are not follow-ups).
+-- window and has a TTFT; prev_* is the previous turn of its session instance
+-- (aiperf x_correlation_id, as atom.sessions pairs them; its conversation when the
+-- slices carry no instance), warm-up included, when that turn is turn - 1 and ended
+-- before this one started (sub-agent turns that overlap their parent are not follow-ups).
 -- think_s = start(k) - end(k-1): the agent's think time + client gap.
 -- decode_gap_s = think_s + TTFT(k): how long a decode must keep turn k-1's KV
 -- for turn k to land on it. prefix_tokens = min(ISL(k), ISL(k-1) + OSL(k-1)):
@@ -402,6 +403,7 @@ CREATE PERFETTO TABLE atom_agentx_turn(
 WITH a AS (
   SELECT s.id, s.ts, s.dur, s.name,
     EXTRACT_ARG(s.arg_set_id, 'debug.conversation') AS conversation,
+    nullif(EXTRACT_ARG(s.arg_set_id, 'debug.x_correlation_id'), '') AS instance,
     EXTRACT_ARG(s.arg_set_id, 'debug.turn') AS turn,
     EXTRACT_ARG(s.arg_set_id, 'debug.ttft_ms') AS ttft_ms,
     EXTRACT_ARG(s.arg_set_id, 'debug.isl') AS isl,
@@ -412,7 +414,7 @@ WITH a AS (
 l AS (
   SELECT a.*,
     LAG(turn) OVER c AS p_turn, LAG(ts + dur) OVER c AS p_end, LAG(isl) OVER c AS p_isl, LAG(osl) OVER c AS p_osl
-  FROM a WINDOW c AS (PARTITION BY conversation ORDER BY turn, ts)
+  FROM a WINDOW c AS (PARTITION BY coalesce(instance, conversation) ORDER BY turn, ts)
 ),
 f AS (
   SELECT l.*, (l.p_turn = l.turn - 1 AND l.p_end <= l.ts) AS fu FROM l, atom_window w

@@ -157,13 +157,15 @@ SELECT node,
 FROM atom_proc_counter_mean WHERE track GLOB 'gpu* busy % (*)' ORDER BY node, gpu_index;
 
 -- Off-decode time of each turn (the campaign's aiperf_phases definition): consecutive
--- requests of one conversation by start time (warm-up included as the earlier one), the
--- later one a profiling request inside the window: gap = its start - the earlier end,
--- off = gap + its TTFT, the time a decode must keep the conversation's KV for it to land.
+-- requests of one session instance (aiperf x_correlation_id, as atom.sessions pairs them;
+-- the conversation when the slices carry no instance) by start time (warm-up included as
+-- the earlier one), the later one a profiling request inside the window: gap = its start -
+-- the earlier end, off = gap + its TTFT, the time a decode must keep the KV for it to land.
 CREATE PERFETTO TABLE atom_v_turn_gap(ts LONG, gap_s DOUBLE, off_s DOUBLE) AS
 WITH a AS (
   SELECT s.ts, s.dur, s.name,
-    EXTRACT_ARG(s.arg_set_id, 'debug.conversation') AS conv,
+    coalesce(nullif(EXTRACT_ARG(s.arg_set_id, 'debug.x_correlation_id'), ''),
+             EXTRACT_ARG(s.arg_set_id, 'debug.conversation')) AS conv,
     EXTRACT_ARG(s.arg_set_id, 'debug.ttft_ms') AS ttft_ms
   FROM slice s WHERE s.name IN ('request', 'request (warm-up)')
 ),
@@ -172,39 +174,3 @@ SELECT l.ts, (l.ts - l.p_end) / 1e9 AS gap_s, (l.ts - l.p_end) / 1e9 + l.ttft_ms
 FROM l, atom_window w
 WHERE l.name = 'request' AND l.p_end IS NOT NULL AND l.ttft_ms IS NOT NULL AND l.conv IS NOT NULL
   AND l.ts >= w.ts AND l.ts + l.dur <= w.ts_end;
-
--- P8 (the campaign's replay_floor.py / big_loss_idle.py): each request beside its conversation's previous one;
--- computed = ISL - cached, growth = ISL - previous ISL, lost = previous ISL - cached.
-CREATE PERFETTO VIEW atom_v_turn_compute(
-  ts LONG, profiling BOOL, isl LONG, cached LONG, computed LONG, growth LONG, lost LONG, after_prev BOOL
-) AS
-WITH a AS (
-  SELECT s.ts, s.dur, s.name = 'request' AS profiling,
-    EXTRACT_ARG(s.arg_set_id, 'debug.conversation') AS conv,
-    EXTRACT_ARG(s.arg_set_id, 'debug.isl') AS isl,
-    EXTRACT_ARG(s.arg_set_id, 'debug.cached_tokens') AS cached
-  FROM slice s WHERE s.name IN ('request', 'request (warm-up)')
-),
-b AS (
-  SELECT a.*,
-    LAG(isl) OVER (PARTITION BY conv ORDER BY ts, isl) AS prev_isl,
-    LAG(ts + dur) OVER (PARTITION BY conv ORDER BY ts, isl) AS prev_end
-  FROM a WHERE isl > 0 AND conv IS NOT NULL
-)
-SELECT ts, profiling, isl, cached, isl - cached AS computed, isl - prev_isl AS growth, prev_isl - cached AS lost,
-  ts >= prev_end AS after_prev
-FROM b;
-
--- Window's profiling requests: growth < 2,070 yet computed 2,070..2,134 paid the DSpark window rebuild;
--- grown, started after its predecessor ended, lost >= 4,096: a big prefix loss (upper bound of avoidable).
-CREATE PERFETTO VIEW atom_v_avoidable(
-  requests LONG, computed DOUBLE, small_growth LONG, at_floor LONG, rebuild_tok DOUBLE, big_n LONG, big_tok DOUBLE
-) AS
-SELECT count(*) AS requests, sum(t.computed) AS computed,
-  sum(iif(t.growth BETWEEN 0 AND 2069, 1, 0)) AS small_growth,
-  sum(iif(t.growth BETWEEN 0 AND 2069 AND t.computed BETWEEN 2070 AND 2134, 1, 0)) AS at_floor,
-  sum(iif(t.growth BETWEEN 0 AND 2069 AND t.computed BETWEEN 2070 AND 2134, t.computed - t.growth, 0)) AS rebuild_tok,
-  sum(iif(t.growth >= 0 AND t.after_prev AND t.lost >= 4096, 1, 0)) AS big_n,
-  sum(iif(t.growth >= 0 AND t.after_prev AND t.lost >= 4096, t.lost, 0)) AS big_tok
-FROM atom_v_turn_compute t, atom_window w
-WHERE t.profiling AND t.ts >= w.ts AND t.ts <= w.ts_end;

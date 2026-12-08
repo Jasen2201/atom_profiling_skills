@@ -1,6 +1,6 @@
 ---
 name: atom-system-profile
-description: "Find system-level (CPU, host, transfer) bottlenecks of an ATOM serving deployment on AMD GPUs: one Perfetto trace per run that shows where every server process's CPU time goes (PP head, PP stage EngineCores, TP workers, pd-send, decode), with per-phase spans from an in-process hook, austin call stacks, per-thread CPU, GC, GPU clocks and node telemetry, plus SQL views, a bottleneck card, run-vs-run compare and a per-point verdict (is the point bound by GPU compute alone). Use for 'stuck in dispatch', head / stage / pd-send hotspots, GIL, GC or off-CPU waits, which PP stage paces the pipeline, P->D hand-off trouble, slow nodes, or comparing two runs. Kernel-level questions belong to the L2 / L3 skills."
+description: "Find system-level (CPU, host, transfer) bottlenecks of an ATOM serving deployment on AMD GPUs: one Perfetto trace per run that shows where every server process's CPU time goes (PP head, PP stage EngineCores, TP workers, pd-send, decode), with per-phase spans from an in-process hook, austin call stacks, per-thread CPU, GC, GPU clocks and node telemetry, plus SQL views, a bottleneck card, run-vs-run compare, a per-point verdict (is the point bound by GPU compute alone) and point analyses (capacity ledger and closed loop, session turns and avoidable prefill, Store load path, hand-off hold, PP head cost). Use for 'stuck in dispatch', head / stage / pd-send hotspots, GIL, GC or off-CPU waits, which PP stage paces the pipeline, P->D hand-off trouble, slow nodes, or comparing two runs. Kernel-level questions belong to the L2 / L3 skills."
 ---
 
 # atom-system-profile (sysprof)
@@ -81,7 +81,12 @@ $SP import-headbench <bench out dir> out.pftrace    # a CPU head bench run
 ```
 
 All nodes go into ONE trace (pids namespaced per node), so cross-node flows
-work. The trace takes its name only when complete: an export that lost data
+work. With `--point` (and `import-kit <run> <point> out.pftrace`) the trace
+also carries what the point analyses below read from the run directory: the
+session instance of each client request (`x_correlation_id`,
+`parent_correlation_id`), a `store load summary` instant from the producer's
+Store load log lines, and an `atom.store_start` instant per Store start log;
+re-import a trace written before them. The trace takes its name only when complete: an export that lost data
 (export problems) exits non-zero and leaves `<out>.partial`, a failed one
 leaves nothing. Keep detail cuts at about 120 s: export plus card then takes
 about 4-5 minutes at 8 cores.
@@ -103,7 +108,10 @@ stall events with a likely cause), `atom.gc`, `atom.gpu` (clocks / power per
 stage GPU), `atom.health` (KFD evictions, node memory), `atom.router`
 (5xx / GoAway / retries per second), `atom.agentx` (multi-turn hand-off:
 decode prefix hit, bytes per request, collapse detector), `atom.tp` (with the
-engine patch: per-request TTFT chain, exact send queue / write, PP pass).
+engine patch: per-request TTFT chain, exact send queue / write, PP pass),
+`atom.capacity`, `atom.sessions`, `atom.storeload`, `atom.hold`,
+`atom.headreplay` (the point analyses below). The card has a section for each
+of the last five; a part without its inputs says "not measured" and why.
 
 ## (iv) Compare two runs
 
@@ -114,6 +122,68 @@ $SP compare A.pftrace B.pftrace [--stage-ref ref.json --decode-ref ref.json]
 Joins every metric on (metric, scope), prints what moved past a noise band,
 the node behind each role, and one verdict line that separates node changed,
 concurrency changed, load composition changed and a real gain or regression.
+
+## (iv b) Point analyses
+
+```
+$SP capacity <trace> [--run <run dir>] [--json out.json] [--md out.md] [--hop-us X]
+$SP sessions <trace> [<trace B>] [--records profile_export.jsonl] [--json]
+$SP storeload <run dir> --point <P> [--skip-s S] [--json]
+```
+
+(the same as `python -m atom.sysprof.<name>`).
+
+- **Capacity ledger** (`atom.capacity`): how far the point is from being bound
+  by GPU compute alone. Per PP stage the pass time t = a + b x new tokens + c x
+  context, fitted on the 10 s engine metrics with the producer's per-pass log
+  (passes in FIFO order; the 30 s interval fit without the log), with R2,
+  standard errors, a split-half check and its validity range; a stage under R2
+  0.8 is a poor fit and nothing is derived from it. Ceilings in new tok/s: A
+  (the binding stage at F = 1 at the window's pass mix; measured / A is its F),
+  C (full steps at F = 1, the slowest stage), B1 (A x the F the stage reaches
+  when fed), B2 (a pipeline model fed the window's passes back to back; a PP
+  hop's transfer only with --hop-us, else an upper bound). The binding stage's
+  wall in points; the closed loop (time out of service Z, the bound with the
+  producer queue gone, the knee N* and whether a higher concurrency can still
+  help); when the Store came up below its plan, the free memory and page cache
+  per NUMA node before it started.
+- **Sessions** (`atom.sessions`): client requests paired into session turns
+  (aiperf `x_correlation_id`, turn - 1); per turn computed = ISL - cached, and
+  the avoidable part: big prefix losses (>= 4,096 tokens of the previous prompt
+  recomputed after it ended; an upper bound) and draft window rebuilds; shares,
+  by idle age and gap, by whose turn, per minute, the closed loop; two traces:
+  the computed-per-request split and the same turns side by side. A trace
+  without session ids reads the run's `profile_export.jsonl`, else pairs by
+  conversation (replays of one conversation mix; flagged).
+- **Store load** (`atom.storeload`): a PP producer's Store loads from queued to
+  data ready: per request from the importer's summary of the Store's
+  `[OFFLOAD-LOAD-PROF]` lines (max over ranks of the wait for a load thread and
+  the load, the critical rank's split), the load threads' busy split from stack
+  samples (fence on the forward stream, slot wait, get, host work off CPU),
+  host fences and the head's dispatch from spans.
+- **Hand-off hold** (`atom.hold`): a finished request's KV hold until the P->D
+  hand-off releases it, by two definitions of one set: the deferred-free
+  request-seconds by leg / finished per s (the primary one) and Little on the
+  `requests_deferred_free` gauge, which runs high because the gauge is read
+  right after a pass's collect added its finished requests (the phase check
+  measures it); with spans, its steps: write request -> release, release ->
+  report, report -> applied at the head (through the stage runner's poll, or
+  pushed to the head). Write request -> release pairs each request's first
+  write request with its last release by the transfer key the hook records on
+  both; it is measured when the fully keyed requests hold at least 90% of the
+  window's write request and release spans (the coverage is printed), and not
+  measured on a trace recorded without the key (the rest of the hold is then
+  shown as A + C, never as A).
+- **PP head** (`atom.headreplay`, spans): the stage-0 GPU timeline replayed per
+  forward; each gap split by who held the next launch, giving the head's share
+  of the stage-0 wall: measured on the gaps an exact anchor pinned, an upper
+  bound on all of them (a gap capped by an upper-bound anchor is not measured);
+  judged only when enough gaps have an exact anchor, the replay hits its
+  anchors within the 5 ms gap threshold and its idle correlates with the
+  engine's (else not judged, with the reason); its carry to every stage (an
+  estimate; the verdict reads its own binding stage's); GIL overlap of the
+  head's threads from stack samples; block accounting per pass by caller over
+  the full window. Over a detail cut the share is that cut's.
 
 ## (v) Verdict: is the point bound by GPU compute alone?
 
@@ -126,7 +196,18 @@ Writes `verdict.md` / `verdict.json`: the limiting role (producer, decode or
 the P->D hand-off), every criterion (producer P*, decode D*, system S*,
 validity V*) with its value, target, pass / fail and an estimated tok/s gain,
 failing criteria ranked by gain, and the TTFT split. The producer ceiling is
-read from the run itself unless `--ceiling` is given. A point whose GPU
+read from the run itself unless `--ceiling` is given: the capacity ledger's C
+when every stage's pass-time fit is good, else its full-feed rate at F = 1;
+the page prints both and which one it used, and appends the capacity ledger.
+A loss row never goes negative: a part computed above the ceiling shows 0
+with a note.
+P3 (partial-step fixed cost) uses the run's own fitted per-pass cost when that
+fit is good; P8 (avoidable prefill) pairs turns by session instance and says
+which source it read; the hand-off hold shows both definitions, the leg
+request-seconds first. With `--spans`, P10-P12 judge the PP head (holding the
+stage-0 GPU, GIL contention, block accounting; causes inside P4 / the gates,
+not added to them), S10 carries the Store load threads' split and the hold its
+steps. An item estimated (E) ranks at half its gain. A point whose GPU
 queues were evicted by the KFD driver for more than 1% of the window is
 marked INVALID. `--register` maps failing criteria to rows of a Markdown
 register of levers.
@@ -140,11 +221,39 @@ seats); the hand-off's part of the kv gate is S11, with its hold per finished
 request split on the page. The floor (P4) and each gate's loss below it (S5,
 S10, S11) are counted once. V3 (usable Store, the plan x the smallest pool's
 fill ratio, below 0.95 of the plan) and V4 (stranded Store objects) are
-validity flags: they mark a confound, never a lever. A trace whose import
+validity flags: they mark a confound, never a lever; V3's note gives the cause
+of a short Store when the Store start logs are in the trace or the run dir. A trace whose import
 lacks the producer or decode metrics its point.json has is not judged
 (re-import), nor one whose kv gate dominates without the held-KV tracks the
 hand-off rule reads. Each page records the verdict version and a digest of
 the package source.
+
+## Site overlay
+
+A site whose engine build logs or names things the public engine does not can
+keep those names out of this package: `ATOM_SYSPROF_OVERLAY=<dir>` (read only
+when set) holds
+
+- `logs.json`: log fields and line patterns per module, e.g.
+  `{"storeload": {"fields": {"<field>": ["d2g" | "slot_wait", "float"]}}}` (the
+  dispatch stamp -> first get, the slot waits inside a load; without them the
+  per-request part of the Store load is not measured and says so), or
+  `{"capacity": {"owners_autosized": "<regex with named groups>", ...}}` (a Store
+  launcher's owner autosize lines; without them a short Store's NUMA nodes are
+  found from free memory against the owners' pin);
+- `atom_overlay/patterns.sql`: an SQL package that replaces the shipped empty
+  `atom_overlay.patterns` with rows (module, kind, GLOB pattern), e.g.
+  ('storeload', 'slot wait', '<host wait helper>') or ('storeload', 'ahead
+  thread', '<thread name>*');
+- extra hook targets for recording go into `ATOM_SYSPROF_SPANS_EXTRA` as usual.
+
+The overlay is checked once a process (logs.json parses, every value has the
+type its module reads, each pattern compiles with the named groups its module
+reads, each field type is int / float / str; `atom_overlay/patterns.sql` loads
+in a throwaway trace processor on an empty trace, gives the columns module,
+kind, pattern, and the modules that read it load with it); a bad part is
+dropped as if unset, with a warning on stderr and in the page, card or import
+sources. No command fails on a bad overlay.
 
 ## Rules
 
