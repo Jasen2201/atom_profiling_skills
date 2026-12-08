@@ -1,6 +1,6 @@
 # ATOM profiling skills
 
-A Claude Code plugin, `atom-profiling`, with four skills: three profile an
+A Claude Code plugin, `atom-profiling`, with five skills: four profile an
 [ATOM](https://github.com/ROCm/ATOM) deployment on AMD GPUs one layer at a
 time, and a fourth puts chosen runs of those layers on one HTML page. Each
 layer reads native tool outputs and writes findings whose closing JSON block
@@ -9,6 +9,7 @@ is what the next layer reads.
 | Skill | Layer | Answers |
 |---|---|---|
 | `atom-serving-profile` (`skills/l1-serving`) | L1 serving | Where serving time goes: TTFT split, ITL against batch size, anomaly windows, whether the forward pass dominates. |
+| `atom-system-profile` (`skills/sysprof`) | System | Where the host side spends its time: per-process phase spans, call stacks, GC, GPU clocks, P->D sends; a bottleneck card, run-vs-run compare and a per-point verdict on whether the point is bound by GPU compute alone. |
 | `atom-step-profile` (`skills/l2-forward-step`) | L2 forward step | What one forward step does across ranks: stragglers, compute versus collective, top kernels. |
 | `atom-kernel-pipeline` (`skills/l3-kernel-pipeline`) | L3 kernel pipeline | Why one kernel is slow: rocprofv3 ATT and PMC, KTRACE or the mono timeline, and a bottleneck verdict. |
 | `atom-profiling-overview` (`skills/overview`) | Overview | The whole picture on one self-contained page: each layer's verdict, whether the runs belong to one analysis, charts, findings prose and viewer links. |
