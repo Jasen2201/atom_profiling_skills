@@ -2,7 +2,7 @@
 
 A Claude Code plugin, `atom-profiling`, with five skills: four profile an
 [ATOM](https://github.com/ROCm/ATOM) deployment on AMD GPUs one layer at a
-time, and a fourth puts chosen runs of those layers on one HTML page. Each
+time, and a fifth puts chosen runs of those layers on one HTML page. Each
 layer reads native tool outputs and writes findings whose closing JSON block
 is what the next layer reads.
 

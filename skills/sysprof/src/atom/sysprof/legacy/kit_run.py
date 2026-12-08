@@ -120,6 +120,8 @@ def store_capacity(run: str | Path) -> dict:
         if o.get("planned"):
             lim = o.get("limiting_pool")
             pool = (o.get("pools") or {}).get(str(lim)) if lim is not None else None
+            if isinstance(pool, dict):  # {"have": GiB, "planned": GiB} as well as [have, planned]
+                pool = [pool.get("have"), pool.get("planned")]
             out = {"planned_gib": float(o["planned"]), "have_gib": o.get("have"), "usable_gib": o.get("usable"),
                    "limiting_pool": lim, "source": "store_check_actual.json"}
             if pool:
