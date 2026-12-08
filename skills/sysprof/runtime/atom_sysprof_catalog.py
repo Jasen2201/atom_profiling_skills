@@ -70,6 +70,7 @@ _EC = "atom.model_engine.engine_core"
 _EU = "atom.model_engine.engine_utility"
 _MR = "atom.model_engine.model_runner"
 _FAN = "atom.kv_transfer.offload.pp_load_fanout"
+_KVS = "atom.kv_transfer.offload.kv_store"
 _MULTI = "atom.kv_transfer.disaggregation.multi.multi_connector"
 _MC = "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
 _SP = "atom.kv_transfer.disaggregation.mooncake.send_process"
@@ -97,7 +98,9 @@ PP_HEAD: tuple[tuple[str, str, str, str], ...] = (
     (_SCH, "Scheduler._query_connector_prefill_match", "admit.tier_match", ""),
     (_SCH, "Scheduler._allocate_admitted_prefill", "admit.allocate",
      "cpu,arg:seq=seq.id,arg:cached=num_cached_blocks"),  # per admission ~15/s
-    (_SCH, "Scheduler._build_prefill_batch", "batch.build", "cpu"),
+    (_SCH, "Scheduler._build_prefill_batch", "batch.build",
+     "cpu,arg:tokens=total_tokens_num_prefill,arg:reqs=num_seqs_prefill"),  # the pass's size, ~5/s
+    (f"{_KVS}.scheduler", "KVStoreOffloadScheduler._build_load_request", "store.load_stamp", "arg:seq=seq.id"),  # load queued
     (_MULTI, "MultiConnectorScheduler.build_connector_meta", "batch.connector_meta", ""),
     ("atom.kv_transfer.offload.mooncake_store.scheduler",
      "MooncakeStoreOffloadScheduler._ensure_lookup_pin_keeping", "lease.check", ""),
@@ -122,6 +125,7 @@ PP_HEAD: tuple[tuple[str, str, str, str], ...] = (
     (_PPT, "PPStageTransport.recv_kv_status", "poll.recv_kv_status", ""),
     (_SCH, "Scheduler._update_from_kv_xfer_finished", "poll.apply", ""),
     (_BM, "BlockManager.deallocate", "poll.free", "arg:seq=seq.id,arg:blocks=len(seq.block_table)"),  # ~15/s
+    (_SCH, "Scheduler._connector_should_defer_free", "finish.defer", "arg:seq=seq.id,ret:defer=int(_rv)"),  # finish -> hold
     # -- completions and outputs --
     (_PPE, "PPEngineCoreProc._collect_pp_completions", "collect", ""),
     (_PPT, "PPStageTransport.recv_completion", "collect.recv", ""),
@@ -189,7 +193,8 @@ PD_WRITE: tuple[tuple[str, str, str, str], ...] = (
 # The P/D send child (ATOM::pd-send-pp<k>, `child_main`): the write path above, its own
 # overrides, the listener's per-request steps and the main thread's READY / SAVED.
 # Queue wait of a send = its pd.listen.submit (listener) to its pd.xfer (a worker),
-# matched by write_nonce (args; FIFO order of one executor without them).
+# matched by write_nonce (args; FIFO order of one executor without them). The request's
+# transfer_id on pd.listen.submit and pd.listen.release pairs a write request with its release.
 PD_SEND: tuple[tuple[str, str, str, str], ...] = (
     *(t for t in PD_WRITE if t[2] != "pd.ready_wait"),
     (_SP, f"{_SPC}._get_kv_cache_ready_event", "pd.ready_wait", ""),  # ReadyTable.wait for READY
@@ -197,14 +202,15 @@ PD_SEND: tuple[tuple[str, str, str, str], ...] = (
     (_SP, f"{_SPC}._rdma_write", "pd.rdma.check", ""),  # staging range check around pd.rdma
     (_SP, f"{_SPC}._write_slot_state", "pd.slot_state", ""),  # replaces the base's
     ("concurrent.futures.thread", "ThreadPoolExecutor.submit", "pd.listen.submit",
-     'arg:nonce=args[0]["write_nonce"]'),  # submit(self._execute_transfer, request_data)
+     'arg:nonce=args[0]["write_nonce"],arg:transfer=args[0]["transfer_id"]'),  # submit(self._execute_transfer, request_data)
     (_MC, "MooncakeConnector._ack_write_request", "pd.listen.ack", ""),
-    (_MC, "MooncakeConnector._record_release", "pd.listen.release", ""),
+    (_MC, "MooncakeConnector._record_release", "pd.listen.release", "arg:transfer=transfer_id"),  # a decode rank's release
     ("multiprocessing.connection", "_ConnectionBase.recv", "pd.stage.recv", ""),  # waits for READY
     (_MC, "MooncakeConnector._keep_request_states", "pd.stage.states", ""),
     (_SP, "ReadyTable.mark", "pd.stage.ready", ""),
     (_SP, f"{_SPC}.cache_saved_prefills", "pd.stage.saved", ""),
-    (_SP, "child_main.<locals>.report", "pd.report", ""),  # DONE to the stage, under a lock
+    (_SP, "child_main.<locals>.report", "pd.report", "arg:kind=len(kind)"),  # DONE / UNREAD to the stage, under a lock
+    (_PPT, "PPKVStatusPusher.try_send", "pd.report.push", "ret:ok=int(_rv)"),  # a report pushed to the head's kv_status
 )
 
 # A ModelRunner worker (ATOM::TP<r>, `AsyncIOProc.busy_loop`): a PP stage's (parent
@@ -250,6 +256,8 @@ RUNNER: tuple[tuple[str, str, str, str], ...] = (
     (_MR, "ModelRunner._process_kvconnector_output_relocating", "runner.connector", ""),
     (_FAN, "PPLoadReceiver.skipping_started.<locals>.dispatch_rest", "runner.connector.fanned", ""),
     (_MULTI, "MultiConnector.start_load_kv", "kv.start_load", ""),
+    (f"{_KVS}.worker", "KVStoreOffloadConnector._do_load_req", "store.load", "cpu,arg:req=req.req_id"),  # a load thread's load
+    (f"{_KVS}.worker", "KVStoreOffloadConnector._report_load_terminal", "store.load_done", "arg:req=req.req_id,arg:ok=int(ok)"),
     (_MR, "ModelRunner.async_proc_aggregation", "runner.kv_poll", ""),
     (_MR, "ModelRunner._finished_kv_transfers", "runner.kv_finished", ""),
     (_FAN, "PPLoadReceiver.locked.<locals>.locked_call", "runner.kv_lock", ""),  # lock wait = this - child
@@ -302,6 +310,7 @@ ENGINE_CORE: tuple[tuple[str, str, str, str], ...] = (
     (_EC, "EngineCore._postprocess", "collect", ""),
     (_SCH, "Scheduler.postprocess", "collect.postprocess", "cpu"),
     (_BM, "BlockManager.deallocate", "poll.free", "arg:seq=seq.id,arg:blocks=len(seq.block_table)"),
+    (_SCH, "Scheduler._connector_should_defer_free", "finish.defer", "arg:seq=seq.id,ret:defer=int(_rv)"),
     (_EC, "EngineCore._release_request_resources", "ec.release", ""),
     (_EU, "EngineUtilityHandler.push_metrics", "loop.metrics", ""),
     (_EU, "EngineUtilityHandler.process_queue", "loop.utility", ""),
