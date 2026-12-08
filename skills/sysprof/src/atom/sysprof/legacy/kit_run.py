@@ -62,7 +62,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from atom.sysprof import CONTRACT
-from atom.sysprof.trace.writer import TraceWriter, node_pid
+from atom.sysprof.trace.writer import TraceWriter, discard, node_pid
 
 S = 1_000_000_000
 VIRT_PID0 = 4_190_000  # virtual (non-OS) processes per node, below 2**22
@@ -1598,8 +1598,12 @@ class KitRunImporter:
 
 
 def import_kit_run(run: str, point: str, out: str) -> list[str]:
-    imp = KitRunImporter(Path(run), point, out)
-    imp.run_all()
+    try:
+        imp = KitRunImporter(Path(run), point, out)
+        imp.run_all()
+    except BaseException:
+        discard(out)  # a failed import leaves no trace, under any name
+        raise
     imp.notes += [f"{k}: {v}" for k, v in sorted(imp.sources.items())]
     imp.notes.append(f"packets: {imp.w.packets}")
     return imp.notes

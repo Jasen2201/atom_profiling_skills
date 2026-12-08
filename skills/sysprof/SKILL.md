@@ -81,8 +81,10 @@ $SP import-headbench <bench out dir> out.pftrace    # a CPU head bench run
 ```
 
 All nodes go into ONE trace (pids namespaced per node), so cross-node flows
-work. Keep detail cuts at about 120 s: export plus card then takes about 4-5
-minutes at 8 cores.
+work. The trace takes its name only when complete: an export that lost data
+(export problems) exits non-zero and leaves `<out>.partial`, a failed one
+leaves nothing. Keep detail cuts at about 120 s: export plus card then takes
+about 4-5 minutes at 8 cores.
 
 ## (iii) Read it
 
