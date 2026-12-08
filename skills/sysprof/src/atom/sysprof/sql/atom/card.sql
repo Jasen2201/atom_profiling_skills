@@ -23,6 +23,11 @@ INCLUDE PERFETTO MODULE atom.gpu;
 INCLUDE PERFETTO MODULE atom.health;
 INCLUDE PERFETTO MODULE atom.agentx;
 INCLUDE PERFETTO MODULE atom.tp_summary;
+INCLUDE PERFETTO MODULE atom.capacity;
+INCLUDE PERFETTO MODULE atom.sessions;
+INCLUDE PERFETTO MODULE atom.storeload;
+INCLUDE PERFETTO MODULE atom.hold;
+INCLUDE PERFETTO MODULE atom.headreplay;
 
 -- The PP head's main thread (role pp_head): the head sections below read it only.
 CREATE PERFETTO TABLE _atom_head_main(utid LONG) AS
@@ -860,4 +865,156 @@ SELECT 53, 'finding', 'P->D sends queue longer than they write (tracepoints, exa
   'rule: exact queue p50 > 2x write p50 (of the ok sends), >= 20 paired sends (atom_pd_send_exact); finding 13 reads '
     || 'the kit''s means'
 FROM atom_tp_pd_send_stage WHERE paired >= 20 AND queue_p50_ms > 2 * write_p50_ms
+-- capacity (atom.capacity): A, the binding stage's 30 s pass-time fit, the closed loop (ord 1800-1819)
+UNION ALL
+SELECT ord, section, item, value, note FROM atom_capacity_card
+-- sessions (atom.sessions): the window's turns paired into sessions, avoidable prefill (ord 1820)
+UNION ALL
+SELECT 1820, 'sessions', 'avoidable prefill',
+  printf('%.1f%% of computed (big prefix losses %.1f%%, draft window rebuild %.1f%%); %d turns lost >= %,d tokens',
+    100 * avoidable_share, 100 * big_share, 100 * rebuild_share, big_n, (SELECT big_loss_tok FROM atom_sess_param)),
+  printf('pairing by %s (match %.1f%%), %,d window requests, %,d computed tok/request', pairing, 100 * coalesce(match_rate, 0),
+    requests, CAST(round(computed_per_req) AS INT))
+    || iif(pairing = 'instance', '', '; no session ids on the request slices: replays of one conversation pair with each '
+      || 'other (re-import, or python -m atom.sysprof sessions TRACE reads the records)')
+FROM atom_sess_summary
+UNION ALL
+SELECT 1820, 'sessions', 'avoidable prefill', 'not measured',
+  iif(EXISTS (SELECT 1 FROM atom_sess_window), 'no client request with a prompt started in the window (no request slices)',
+      'no profiling window in the trace')
+WHERE NOT EXISTS (SELECT 1 FROM atom_sess_summary)
+-- Store load (atom.storeload): per request from the importer's summary of the Store's load log, the load
+-- threads from samples, the head's dispatch from spans (ord 1830-1859)
+UNION ALL
+SELECT 1830 + ord, 'Store load', item,
+  CASE unit WHEN 'ms' THEN printf('%.0f ms', value) WHEN 'share' THEN printf('%.1f%%', 100 * value)
+    WHEN 'share of busy' THEN printf('%.1f%% of busy', 100 * value) WHEN 'threads' THEN printf('%.2f threads', value)
+    ELSE printf('%.2f', value) END,
+  coalesce(note, '')
+FROM atom_storeload_summary WHERE value IS NOT NULL
+UNION ALL
+SELECT 1855 + row_number() OVER (ORDER BY part), 'Store load', part, 'not measured', coalesce(reason, '')
+FROM atom_storeload_status
+WHERE status != 'measured'
+-- hand-off hold (atom.hold): both definitions per producer process, the gauge's read phase, the steps per node,
+-- what is not measured (ord 2000 + 3 x process + definition; 2100 + 100 x node + the split's ord; then status)
+UNION ALL
+SELECT 2000 + 3 * (dense_rank() OVER (ORDER BY process) - 1)
+    + CASE definition WHEN 'leg request-seconds, all legs' THEN 0 WHEN 'leg request-seconds, P->D send legs' THEN 1 ELSE 2 END,
+  'hand-off hold',
+  iif((SELECT count(DISTINCT process) FROM atom_hold_metrics) > 1, substr(process, 1, instr(process, ' · ') - 1) || ': ', '')
+    || 'held per finished request: ' || definition || iif(definition = 'leg request-seconds, all legs', ' (primary)', '')
+    || iif(definition = 'Little on the gauge', ' (biased high)', ''),
+  printf('%.0f ms (%.1f held / %.2f finished per s)', hold_ms, held_requests, finished_per_s),
+  window || ': ' || note
+    || iif(definition = 'Little on the gauge', '; read at each metrics push at the top of the head loop, mostly right after '
+      || 'a pass''s collect added its finished requests and before their frees', '')
+FROM atom_hold_metrics
+WHERE definition != 'gauge - all legs' AND window = iif(EXISTS (SELECT 1 FROM atom_hold_metrics WHERE window = 'full window'),
+  'full window', 'profiling window')
+UNION ALL
+SELECT 2040, 'hand-off hold', 'gauge read phase (spans)',
+  printf('%.0f%% of %d metrics pushes within 20 ms of a collect vs %.0f%% of random instants', 100 * push_within_20ms, pushes,
+    100 * random_within_20ms),
+  printf('a push %.0f ms after the last collect on average vs %.0f ms at random', push_since_collect_ms, random_since_collect_ms)
+FROM atom_hold_gauge_phase WHERE pushes > 0
+UNION ALL
+SELECT 2041, 'hand-off hold', 'report path', group_concat(node || ': ' || path, ', '), group_concat(note, '; ')
+FROM atom_hold_path HAVING count(*) > 0
+UNION ALL
+SELECT 2100 + 100 * coalesce(n.k - 1, 0) + x.ord, 'hand-off hold',
+  iif(x.node IS NULL OR (SELECT count(*) FROM atom_hold_path) < 2, '', x.node || ': ') || trim(x.part),
+  iif(x.ms IS NULL, 'not measured', printf('%.0f ms', x.ms)),
+  x.source || coalesce('; ' || x.note, '')
+FROM atom_hold_split x LEFT JOIN (SELECT node, row_number() OVER (ORDER BY node) AS k FROM atom_hold_path) n USING (node)
+WHERE x.ord >= 10 AND (x.ms IS NOT NULL OR x.note GLOB 'not measured*')
+UNION ALL
+SELECT 2100 + 100 * (SELECT count(*) FROM atom_hold_path) + row_number() OVER (ORDER BY part), 'hand-off hold', part,
+  'not measured', coalesce(reason, '')
+FROM atom_hold_status
+WHERE status = 'not measured' AND part != 'send done per request (spans)'
+-- PP head (atom.headreplay, spans): the stage-0 GPU held by the head, its GIL, block accounting (ord 3000-3029)
+UNION ALL
+SELECT 3000, 'PP head (replay)', 'head holds the stage-0 GPU',
+  iif(quality = 'ok', '', 'not judged: ' || quality_why || '; ')
+    || printf('anchored gaps %.2f pts of stage-0 wall (%d of %d gaps > 5 ms at an exact anchor), all gaps %.2f (an upper '
+    || 'bound; scaled to the engine''s idle %.2f); carried to stage %d ~%.2f-%.2f pts', coalesce(head_share_anchored_pts, 0),
+    anchored_gaps5, gaps5, head_share_pts, coalesce(head_share_scaled_pts, 0), bind_stage, coalesce(bind_pts_lo, 0),
+    coalesce(bind_pts_hi, 0)),
+  printf('%.0f s; %d stage-0 gaps > 5 ms (%.1f s): downstream %.0f%%, runner host %.0f%%, waiting for the head %.0f%%; '
+    || 'G from %s; the carry is an estimate (c 0.5-0.7) to the stage with the highest F over this trace''s window '
+    || '(the verdict uses its own binding stage)', window_s, gaps5, gaps5_s, 100 * coalesce(downstream, 0),
+    100 * coalesce(runner_host, 0), 100 * coalesce(waits_head, 0), g_source)
+FROM atom_head_share
+UNION ALL
+SELECT 3000 + row_number() OVER (ORDER BY share_s DESC), 'PP head (replay)', printf('head busy in %s · %s', phase, span),
+  printf('%.0f%% of the head share', 100 * of_share), printf('%.1f s', share_s)
+FROM (SELECT * FROM atom_head_share_by_span ORDER BY share_s DESC LIMIT 3)
+UNION ALL
+SELECT 3005, 'PP head (replay)', 'head GIL',
+  printf('busy off-CPU %.1f%% of the main thread; another head thread on CPU %.0f%% of it (base %.0f%% when on CPU)',
+    100 * o.of_main, 100 * coalesce(o.other_on_cpu, 0), 100 * coalesce(n.other_on_cpu, 0)),
+  'stack samples, threads of the head process only (a helper process shares no GIL)'
+FROM atom_head_gil o JOIN atom_head_gil n ON n.cls = 'busy, on-CPU' WHERE o.cls = 'busy, off-CPU'
+UNION ALL
+SELECT 3005 + row_number() OVER (ORDER BY at_busy_off_threads DESC), 'PP head (replay)', printf('on CPU while it waits: %s', grp),
+  printf('%.2f threads', at_busy_off_threads), printf('%d threads; %.0f%% of the window on CPU', threads, 100 * on_cpu_share)
+FROM (SELECT * FROM atom_head_gil_thread ORDER BY at_busy_off_threads DESC LIMIT 3)
+UNION ALL
+SELECT 3010, 'PP head (replay)', printf('head block accounting (%s)', b.scope),
+  printf('%.1f ms/pass (%.0f%% of the main thread''s wall): allocate %.1f, publish %.1f, free %.1f', b.ms_per_pass, 100 * b.of_wall,
+    coalesce((SELECT ms_per_pass FROM atom_head_blocks x WHERE x.scope = b.scope AND x.kind = 'allocate' AND x.caller = '(all)'), 0),
+    coalesce((SELECT ms_per_pass FROM atom_head_blocks x WHERE x.scope = b.scope AND x.kind = 'publish' AND x.caller = '(all)'), 0),
+    coalesce((SELECT ms_per_pass FROM atom_head_blocks x WHERE x.scope = b.scope AND x.kind = 'free' AND x.caller = '(all)'), 0)),
+  printf('%d passes; self time of admit.allocate, schedule.publish_store_hit, poll.free per batch.build', b.passes)
+FROM atom_head_blocks b WHERE b.kind = '(all)' AND b.caller = '(all)'
+  AND b.scope = iif(EXISTS (SELECT 1 FROM atom_head_blocks WHERE scope = 'full window'), 'full window', 'profiling window')
+UNION ALL
+SELECT 3012, 'PP head (replay)', printf('head process >= 1 core (%s)', scope),
+  printf('%.0f%% of 3 s means (%.0f%% of seconds); mean %.2f, p99 %.2f cores', 100 * coalesce(ge_100_3s, 0), 100 * ge_100,
+    cores_mean, cores_p99),
+  'one GIL: a process near one core has no CPU left for its other threads'
+FROM atom_head_cpu WHERE EXISTS (SELECT 1 FROM atom_hr_head)
+UNION ALL
+SELECT 3015 + row_number() OVER (ORDER BY item), 'PP head (replay)', item, status, coalesce(detail, '')
+FROM atom_head_replay_status
+WHERE status NOT IN ('measured', 'n/a') AND EXISTS (SELECT 1 FROM atom_hr_head)
+UNION ALL
+SELECT 3015, 'PP head (replay)', 'head', 'not measured', detail
+FROM atom_head_replay_status WHERE item = 'head' AND NOT EXISTS (SELECT 1 FROM atom_hr_head)
+-- findings of the modules above
+UNION ALL
+SELECT 54, 'finding', 'Store load threads wait for the forward stream',
+  group_concat(printf('stage %d: %.2f of %d threads busy, %.0f%% of it fence + slot wait', stage, busy_threads, threads,
+    100 * forward_stream_waits), ' · '),
+  'rule: fence + slot wait > 50% of the load threads'' busy time and > 70% of them busy (atom_storeload_busy): '
+    || 'loads queue behind the forward'
+FROM atom_storeload_busy WHERE stage IS NOT NULL AND forward_stream_waits > 0.5 AND busy_threads > 0.7 * threads
+HAVING count(*) > 0
+UNION ALL
+SELECT 55, 'finding', 'hold gauge phase-locked',
+  printf('%.0f%% of the metrics pushes within 20 ms of a collect vs %.0f%% of random instants', 100 * push_within_20ms,
+    100 * random_within_20ms),
+  'rule: > 3x random over >= 20 pushes: Little on requests_deferred_free runs high; read the leg request-seconds'
+FROM atom_hold_gauge_phase WHERE pushes >= 20 AND push_within_20ms > 3 * random_within_20ms
+UNION ALL
+SELECT 56, 'finding', 'PP head holds the stage-0 GPU',
+  printf('%.2f pts of stage-0 wall (anchored gaps); ~%.2f-%.2f pts of stage %d', head_share_anchored_pts,
+    coalesce(bind_pts_lo, 0), coalesce(bind_pts_hi, 0), bind_stage),
+  'rule: anchored gaps >= 1.5 pts and the replay judged (quality ok): the stage-0 runner waits for the head''s next RPC '
+    || 'while the head is busy (atom_head_share)'
+FROM atom_head_share WHERE quality = 'ok' AND head_share_anchored_pts >= 1.5
+UNION ALL
+SELECT 57, 'finding', 'head GIL contention',
+  printf('busy off-CPU %.1f%% of the main thread, another head thread on CPU %.0f%% of it (base %.0f%%)', 100 * o.of_main,
+    100 * o.other_on_cpu, 100 * n.other_on_cpu),
+  'rule: busy off-CPU >= 10% of the main thread''s samples and another head thread on CPU >= 30 points above the base rate'
+FROM atom_head_gil o JOIN atom_head_gil n ON n.cls = 'busy, on-CPU'
+WHERE o.cls = 'busy, off-CPU' AND o.of_main >= 0.10 AND o.other_on_cpu - n.other_on_cpu >= 0.3
+UNION ALL
+SELECT 58, 'finding', 'head block bookkeeping',
+  printf('%.1f ms/pass, %.0f%% of the head main thread''s wall (%s)', ms_per_pass, 100 * of_wall, scope),
+  'rule: block accounting (allocate, publish, free) >= 25% of the head main thread''s wall (atom_head_blocks)'
+FROM atom_head_blocks WHERE kind = '(all)' AND caller = '(all)' AND of_wall >= 0.25
+  AND scope = iif(EXISTS (SELECT 1 FROM atom_head_blocks WHERE scope = 'full window'), 'full window', 'profiling window')
 ) WHERE value IS NOT NULL;
