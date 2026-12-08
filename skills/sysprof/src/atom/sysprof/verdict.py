@@ -2174,7 +2174,7 @@ def _reprice_padding(v: Verdict) -> None:
 def build(trace: str, ceiling: float | None = None, spans: str | None = None, register: str | None = None,
           stage_ref: str | None = None, decode_ref: str | None = None) -> Verdict:
     """One point's verdict; ``ceiling`` None takes the run's own (full-feed rate at F = 1, else the T1 fit)."""
-    from atom.sysprof.cli import _tp, overlay_problems
+    from atom.sysprof.cli import _tp, overlay_check, overlay_problems
 
     spans_res: dict = {}
     th = None
@@ -2186,6 +2186,7 @@ def build(trace: str, ceiling: float | None = None, spans: str | None = None, re
             except Exception as e:  # noqa: BLE001 - re-raised below, in the caller's thread
                 spans_res["error"] = e
 
+        overlay_check()  # once, here: the spans thread and this one would both run the check
         th = threading.Thread(target=read_spans, name="verdict-spans", daemon=True)
         th.start()
     tp = _tp(trace)

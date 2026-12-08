@@ -217,11 +217,13 @@ def load(trace: str | None = None, records: str | None = None, window: tuple[int
     """One point's session numbers from the first source that pairs by instance (module docstring)."""
     t0 = time.time()
     res: dict = {}
+    reqs: list[tuple[int, int, int]] = []
     if trace:
         tp = _tp(trace)
         try:
             res = summarize(tp, turns)
             meta = _meta(tp)
+            reqs = [(x["ts"], x["isl"], x["cached"] or 0) for x in _rows(tp, "SELECT ts, isl, cached FROM atom_sess_turn")]
         finally:
             tp.close()
         label = meta["label"] or Path(trace).stem
@@ -230,6 +232,7 @@ def load(trace: str | None = None, records: str | None = None, window: tuple[int
             res["timing"] = {"total_s": time.time() - t0}
             return res
         records = records or meta["records"]
+        own_window = window is None
         wname = "given window" if window else f"{meta['window_name']} of {trace}"
         window, conc = window or meta["window"], conc or meta["conc"]
         if not records:
@@ -242,7 +245,23 @@ def load(trace: str | None = None, records: str | None = None, window: tuple[int
             return res
     if not records:
         return {"notes": ["not measured: no trace and no aiperf records"]}
-    rec = from_records(records, window, conc, turns, keep)
+    loaded = None
+    if trace and own_window and reqs and window:  # the same one-to-one check as the verdict (avoidable)
+        loaded = read_records(records)
+        m = match_records(loaded[0], reqs)
+        if m["rate"] is not None and m["rate"] < REC_MATCH_OK:
+            why = (f"aiperf records {records} not used: they match {m['matched']:,} of the trace's "
+                   f"{m['requests']:,} window requests ({m['rate']:.1%}, under {REC_MATCH_OK:.0%})")
+            print(f"sysprof sessions: {why}", file=sys.stderr)
+            if not res:
+                return {"label": label, "notes": [f"not measured: {why}"]}
+            res["source"], res["label"] = "trace request slices (conversation pairing)", label
+            res["notes"] = [f"{why}; pairing by conversation"]
+            return res
+        if m["offset_ns"]:
+            window = (window[0] - m["offset_ns"], window[1] - m["offset_ns"])
+            wname += f", records clock {m['offset_ns'] / 1e9:+.3f} s off the trace's (matched after it)"
+    rec = from_records(records, window, conc, turns, keep, loaded=loaded)
     rec["source"] = f"aiperf records {records}" + (f"; {wname}" if trace else "")
     rec["label"] = label if trace else Path(records).parent.name
     if res.get("summary"):  # the trace's own conversation pairing, as the verdict read it before
