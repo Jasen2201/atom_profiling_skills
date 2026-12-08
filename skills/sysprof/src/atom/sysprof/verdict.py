@@ -345,7 +345,7 @@ def _ceiling(v: Verdict, given: float | None, ref: dict | None) -> None:
                "ref_tok_max": (ref.get("tok_range") or [None, None])[1], "ref_step_tok": ref.get("full_step_tok")}
         # the full-feed ceiling at the window's composition: its intervals carry their own context per token
         cw, cf = (p.get("ctx_per_tok"), (ff or {}).get("ctx_per_tok")) if p else (None, None)
-        if full and cw and cf:
+        if full and cw and cf and full["seconds"] >= CEILING_FULL_S:  # a full feed too short for a ceiling is not scaled
             a, w = ms_at(cf), ms_at(cw)
             sw = max(w, key=w.get)
             full.update({"ctx_per_tok": cf, "window_ctx_per_tok": cw, "scaled_tok_s": full["tok_s"] * a[sw] / w[sw],
