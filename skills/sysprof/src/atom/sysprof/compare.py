@@ -748,7 +748,10 @@ def _decode_norm(tp, run: Run, ref: dict) -> None:
     run.norm["decode_beta"] = beta
     for x in decode_index.node_index(tp, ref):
         m = _NODE.match(x["node"])
-        if not m:
+        why = decode_index.config_diff(ref, decode_index.decode_config(run.meta.get("run"), x["node"]))
+        if why:
+            run.notes.append(f"T10 {x['node']}: not compared with the reference: {why}")
+        if not m or why:
             continue
         # each 10 s interval over the reference at its own N, in the cells the index matched
         per = [c["wall_ms"] / (rb[c["cell_lo"]]["wall_ms"] + beta * (c["n"] - rb[c["cell_lo"]]["n"])) for c in ivs
