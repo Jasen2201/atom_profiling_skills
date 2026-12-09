@@ -176,7 +176,12 @@ $SP storeload <run dir> --point <P> [--skip-s S] [--json]
   both; it is measured when the fully keyed requests hold at least 90% of the
   window's write request and release spans (the coverage is printed), and not
   measured on a trace recorded without the key (the rest of the hold is then
-  shown as A + C, never as A).
+  shown as A + C, never as A). The report path is read from the push spans
+  (`pd.report.push`); with stack samples its line also says on which send
+  processes the push call shows in the stacks ("push seen in stacks on stage N
+  (k samples)"), evidence beside the spans, not the path: a trace whose spans
+  read the poll path while the stacks show a push says so, and its hold steps
+  still read the poll path.
 - **PP head** (`atom.headreplay`, spans): the stage-0 GPU timeline replayed per
   forward; each gap split by who held the next launch, giving the head's share
   of the stage-0 wall: measured on the gaps an exact anchor pinned, an upper
