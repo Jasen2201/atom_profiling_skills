@@ -38,7 +38,7 @@ MODULE = "atom.sessions"
 AVOIDABLE_COLS = ("requests", "computed", "small_growth", "at_floor", "rebuild_tok", "big_n", "big_tok")
 LEGACY_COLS = ("requests", "computed", "rebuild_tok", "big_n", "big_tok", "rebuild_share", "big_share", "avoidable_share")
 FOLLOW = ("big_loss", "block_tail", "covered", "draft_rebuild", "mid_loss", "shorter")
-# Fields of a compact record (read_records); the slice args add the importer's names (request_args).
+# A record's first fields (read_records: aiperf.Record); the slice args add the importer's names (request_args).
 REC_FIELDS = ("t0", "t1", "profiling", "instance", "parent", "conversation", "turn", "depth", "isl", "osl", "cached",
               "ttft_ms", "latency_ms", "cancelled")
 COVERAGE_OK = 0.02  # records whose window requests differ from the trace's request slices by more are not used
@@ -48,61 +48,27 @@ REC_OFFSET_MIN_N = 20  # a clock offset needs this many requests unique by (ISL,
 REC_OFFSET_AGREE = 0.5  # ... this share of them within REC_MATCH_TOL_NS of their median start difference
 
 
-def _num(x, cast=int):
-    try:
-        return cast(x) if x not in (None, "") else None
-    except (TypeError, ValueError):
-        return None
-
-
-def _metric(mt: dict, k: str, cast=int):
-    x = mt.get(k)
-    return _num(x.get("value"), cast) if isinstance(x, dict) else None
-
-
 def read_records(path: str | Path) -> tuple[list[tuple], dict]:
-    """Stream an aiperf profile_export.jsonl into compact per-request tuples (REC_FIELDS), sorted by start.
-    Memory follows the record count, not the file: one line is decoded at a time; ids are shared strings."""
-    ids: dict[str, str] = {}
-    out: list[tuple] = []
-    stats = {"lines": 0, "bad_lines": 0, "no_times": 0}
+    """The records of an aiperf profile_export.jsonl that have a start and an end, sorted by start: aiperf.Record
+    tuples, whose first fields are REC_FIELDS (one streaming reader for the importer and this module)."""
+    from atom.sysprof.aiperf import read_records as read_all
 
-    def intern(s) -> str:
-        return ids.setdefault(str(s), str(s)) if s else ""
-
-    with open(path, "rb") as f:
-        for line in f:
-            if not line.strip():
-                continue
-            stats["lines"] += 1
-            try:
-                d = json.loads(line)
-                md, mt = d.get("metadata") or {}, d.get("metrics") or {}
-            except (ValueError, AttributeError):
-                stats["bad_lines"] += 1  # a torn last line
-                continue
-            t0, t1 = _num(md.get("request_start_ns")), _num(md.get("request_end_ns"))
-            if not t0 or not t1:
-                stats["no_times"] += 1
-                continue
-            out.append((t0, t1, md.get("benchmark_phase") == "profiling", intern(md.get("x_correlation_id")),
-                        intern(md.get("parent_correlation_id")), intern(md.get("conversation_id")),
-                        _num(md.get("turn_index")) or 0, _num(md.get("agent_depth")) or 0,
-                        _metric(mt, "input_sequence_length") or 0, _metric(mt, "output_sequence_length") or 0,
-                        _metric(mt, "usage_prompt_cache_read_tokens") or 0,
-                        _metric(mt, "time_to_first_token", float) or 0.0, _metric(mt, "request_latency", float) or 0.0,
-                        bool(md.get("was_cancelled"))))
-    out.sort()
-    stats["records"] = len(out)
-    stats["profiling"] = sum(1 for r in out if r[2])
+    recs, st = read_all(path)
+    out = [r for r in recs if r.t1]
+    out.sort(key=lambda r: tuple(-1 if x is None else x for x in r[: len(REC_FIELDS)]))  # cached may be None
+    stats = {"lines": st["lines"], "bad_lines": st["bad_lines"], "no_times": st["no_start"] + len(recs) - len(out),
+             "records": len(out), "profiling": sum(1 for r in out if r[2])}
     return out, stats
 
 
 def request_args(r: tuple) -> dict:
     """A record's request slice args: the importer's names, plus the session instance and its parent."""
-    return {"isl": r[8], "osl": r[9], "cached_tokens": r[10], "ttft_ms": round(r[11], 1), "latency_ms": round(r[12], 1),
-            "conversation": r[5], "turn": r[6], "agent_depth": r[7], "phase": "profiling" if r[2] else "warmup",
-            "cancelled": r[13], "x_correlation_id": r[3], "parent_correlation_id": r[4]}
+    a = {"isl": r[8], "osl": r[9], "cached_tokens": r[10], "ttft_ms": round(r[11], 1), "latency_ms": round(r[12], 1),
+         "conversation": r[5], "turn": r[6], "agent_depth": r[7], "phase": "profiling" if r[2] else "warmup",
+         "cancelled": r[13], "x_correlation_id": r[3], "parent_correlation_id": r[4]}
+    if r[10] is None:  # the record has no cached tokens: no arg, so readers see NULL (not measured), never 0
+        del a["cached_tokens"]
+    return a
 
 
 def write_request_lanes(w, parent: int, records: list[tuple]) -> int:
@@ -277,7 +243,7 @@ def match_records(recs: list[tuple], reqs: list[tuple[int, int, int]]) -> dict:
     by: dict[tuple[int, int], list[int]] = {}
     for r in recs:
         if r[2]:
-            by.setdefault((r[8], r[10]), []).append(r[0])
+            by.setdefault((r[8], r[10] or 0), []).append(r[0])
     want: dict[tuple[int, int], list[int]] = {}
     for ts, isl, cached in reqs:
         want.setdefault((isl, cached), []).append(ts)
@@ -341,7 +307,8 @@ def avoidable(tp, records: str | None = None) -> dict | None:
             why = (f"the records cover {s['requests']:,} of the trace's {m['requests']:,} window requests ({cov:.1%}; "
                    f"more than {COVERAGE_OK:.0%} apart); {mtxt}{tail}")
         else:
-            out = {**{k: s[k] for k in ("pairing", "match_rate", *AVOIDABLE_COLS)}, "source": f"aiperf records {path}",
+            out = {**{k: s[k] for k in ("pairing", "match_rate", "followups", "cached_n", *AVOIDABLE_COLS)},
+                   "source": f"aiperf records {path}",
                    "coverage": cov, "records_match": m["rate"], "records_matched": m["matched"],
                    "clock_offset_s": off / 1e9 if off else None, "param": par}
             warn = ([f"records torn ({st['bad_lines']:,} unreadable lines)"] if st.get("bad_lines") else []) + (
@@ -449,8 +416,11 @@ def render(res: dict, title: str = "") -> str:
             (f"- {n:,} window requests, {s['followups']:,} follow-ups (turn > 0), {s['paired']:,} paired (match "
              f"{_f(s['match_rate'], '.2%')}); {_f(s['instances'], ',')} instances; "
              f"{_f(s['multi_instance_conversations'], ',')} of {s['conversations']:,} conversations run by several "
-             f"instances, {_f(s['dup_conversation_turns'], ',')} duplicate (conversation, turn){agree}"),
-            f"- computed {s['computed_per_req']:,.1f} tok/request (ISL {s['isl_mean']:,.0f} - cached {s['cached_mean']:,.0f})",
+             f"instances, {_f(s['dup_conversation_turns'], ',')} duplicate (conversation, turn){agree}")]
+    if not s.get("cached_n"):  # computed = ISL - cached: nothing to split without the records' cached tokens
+        return "\n".join(out + ["- computed and avoidable prefill: not measured: the records carry no "
+                                "usage_prompt_cache_read_tokens (the server's usage.prompt_tokens_details.cached_tokens)"])
+    out += [f"- computed {s['computed_per_req']:,.1f} tok/request (ISL {s['isl_mean']:,.0f} - cached {s['cached_mean']:,.0f})",
             (f"- **avoidable {s['avoidable_share']:.2%} of computed** ({s['avoidable_per_req']:,.1f} tok/request): big "
              f"prefix losses {s['big_share']:.2%} ({s['big_n']:,} turns, {s['big_tok'] / n:,.1f} tok/request, an upper "
              f"bound) + draft window rebuild {s['rebuild_share']:.2%} ({s['at_floor']:,} of {s['small_growth']:,} turns "
@@ -534,7 +504,7 @@ def main(argv: list[str] | None = None) -> int:
     res = [load(t, r, win, a.conc, turns=len(srcs) == 2, keep=a.write_trace if len(srcs) == 1 else None)
            for t, r in zip(srcs, recs, strict=False)]
     pair = None
-    if len(res) == 2 and all(x.get("summary") for x in res):
+    if len(res) == 2 and all(x.get("summary") and x["summary"].get("cached_n") for x in res):  # computed needs cached
         pair = (decompose(res[0], res[1]), match(res[0], res[1]))
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     if a.json:

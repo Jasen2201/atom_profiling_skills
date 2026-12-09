@@ -17,7 +17,8 @@
 --     random phase.
 --     Over the profiling window and over the full window when the trace has one.
 -- (b) the hand-off's steps from spans (profiling window), per producer node, on the
---     send processes that hear the decode's releases (pd.listen.release):
+--     processes that run the sends (a pd-send child, or a runner with
+--     ATOM_PD_SEND_PROCESS=0) and hear the decode's releases (pd.listen.release):
 --     write request -> release, release -> report (pd.report), and the
 --     stable boundary "report emitted -> applied at the head" (poll.apply), read on
 --     both paths: through the stage's runner poll (pd.poll_done, then the head's next
@@ -26,6 +27,9 @@
 --     samples, the pushes seen in the send processes' stacks beside it, per stage:
 --     atom_hold_push_stacks); the rest of the hold (P finish ->
 --     the decode's write request) is the total less the measured steps.
+--     B, write request -> send done per send, on every node that sends: pd.xfer's queue
+--     (spans, else the ROCm/ATOM#4348 tracepoints: atom.pdsend) + its wall; without a
+--     queue it is not measured.
 --     Write request -> release per request: its first write request to its last release,
 --     paired by the transfer key both spans carry (catalog args); measured when the fully
 --     keyed requests hold >= 90% of the window's write request and release spans (the
@@ -35,6 +39,7 @@
 
 INCLUDE PERFETTO MODULE atom.spans;
 INCLUDE PERFETTO MODULE atom.cpuprof;
+INCLUDE PERFETTO MODULE atom.pdsend;
 INCLUDE PERFETTO MODULE atom_overlay.patterns;
 
 -- (a) engine metrics: the scheduler's tracks, time-weighted over a window.
@@ -89,9 +94,23 @@ SELECT window, process, 'gauge - all legs', (gauge - legs) / fin * 1e3, gauge - 
 FROM m WHERE gauge IS NOT NULL AND legs IS NOT NULL AND fin > 0
 ORDER BY window, process, definition;
 
--- (b) spans of the hand-off, per producer node.
+-- (b) spans of the hand-off, per producer node: the processes that run the sends (any role), those that
+-- hear the releases.
+CREATE PERFETTO TABLE _atom_hd_sendproc(upid LONG, node STRING, stage LONG, role STRING) AS
+SELECT upid, node, stage, max(role) AS role FROM atom_span WHERE role = 'pd_send' OR name = 'pd.xfer' GROUP BY upid;
+
 CREATE PERFETTO TABLE _atom_hd_relproc(upid LONG, node STRING, stage LONG) AS
-SELECT upid, node, stage FROM atom_span WHERE role = 'pd_send' AND name = 'pd.listen.release' GROUP BY upid;
+SELECT upid, node, stage FROM atom_span
+WHERE upid IN (SELECT upid FROM _atom_hd_sendproc) AND name = 'pd.listen.release' GROUP BY upid;
+
+-- Per sending node: its sends in the window, those with a queue and where it came from (B's input).
+CREATE PERFETTO TABLE _atom_hd_b(node STRING, sends LONG, queued LONG, source STRING, runner_only LONG) AS
+SELECT p.node, count(x.id) AS sends, count(x.queue_ms) AS queued,
+  CASE WHEN sum(x.queue_source = 'spans') > 0 AND sum(x.queue_source = 'tracepoints') > 0 THEN 'spans + tracepoints'
+    WHEN sum(x.queue_source = 'spans') > 0 THEN 'spans' WHEN sum(x.queue_source = 'tracepoints') > 0 THEN 'tracepoints' END
+    AS source,
+  min(p.role != 'pd_send') AS runner_only
+FROM _atom_hd_sendproc p LEFT JOIN atom_pd_xfer x USING (upid) GROUP BY p.node;
 
 -- key: the request's transfer key (submit / release args; NULL in traces before it).
 CREATE PERFETTO TABLE _atom_hd_ev(node STRING, kind STRING, ts LONG, te LONG, arg LONG, key LONG) AS
@@ -224,11 +243,8 @@ UNION ALL
 SELECT node, 'every runner poll -> head apply (not a report''s)', (next_apply - te) / 1e6
 FROM _atom_hd_pickup WHERE kind = 'poll_done' AND next_apply IS NOT NULL
 UNION ALL
-SELECT s.node, 'write request -> send done (each send)',
-  EXTRACT_ARG(sl.arg_set_id, 'debug.queue_ms') + s.dur / 1e6
-FROM atom_span s JOIN slice sl USING (id)
-WHERE s.role = 'pd_send' AND s.name = 'pd.xfer' AND s.node IN (SELECT node FROM _atom_hd_relproc)
-  AND EXTRACT_ARG(sl.arg_set_id, 'debug.queue_ms') IS NOT NULL
+SELECT p.node, 'write request -> send done (each send)', x.queue_ms + x.dur / 1e6
+FROM atom_pd_xfer x JOIN _atom_hd_sendproc p USING (upid) WHERE x.queue_ms IS NOT NULL
 UNION ALL
 SELECT q.node, 'write request -> release (per request, transfer key)', q.ms
 FROM _atom_hd_keyed_req q JOIN _atom_hd_c c USING (node) WHERE c.status = 'measured';
@@ -293,8 +309,8 @@ SELECT ev.node,
     ELSE '' END AS note
 FROM ev LEFT JOIN st USING (node);
 
--- The hold split per producer node: both totals (the full window when there is one), the measured steps on
--- the node's path and the rest; ms NULL: not measured (the note says why).
+-- The hold split per sending node: both totals (the full window when there is one), the measured steps on
+-- its path and the rest; ms NULL: not measured (the note says why: sends in the runner hear no release).
 CREATE PERFETTO TABLE atom_hold_split(node STRING, ord LONG, part STRING, ms DOUBLE, source STRING, note STRING) AS
 WITH pth AS (SELECT node, path FROM atom_hold_path),
 win AS (SELECT iif(EXISTS (SELECT 1 FROM _atom_hd_win WHERE window = 'full window'), 'full window', 'profiling window') AS w),
@@ -303,16 +319,19 @@ tot AS (
     AND definition IN ('Little on the gauge', 'leg request-seconds, all legs') GROUP BY definition
 ),
 c AS (SELECT node, part, mean_ms FROM atom_hold_chain),
+nd AS (SELECT node FROM _atom_hd_b UNION SELECT node FROM pth),
 st AS (
-  SELECT p.node, cc.status AS c_status, cc.ms AS c_ms, cc.reason AS c_reason,
-    (SELECT mean_ms FROM c WHERE c.node = p.node AND c.part = 'release -> report') AS d1,
-    (SELECT mean_ms FROM c WHERE c.node = p.node AND c.part = iif(p.path = 'push', 'report -> head kv_status read (push)',
+  SELECT n.node, cc.status AS c_status, cc.ms AS c_ms, cc.reason AS c_reason,
+    (SELECT mean_ms FROM c WHERE c.node = n.node AND c.part = 'release -> report') AS d1,
+    (SELECT mean_ms FROM c WHERE c.node = n.node AND c.part = iif(p.path = 'push', 'report -> head kv_status read (push)',
        'report -> runner poll (pipe)')) AS d2,
-    (SELECT mean_ms FROM c WHERE c.node = p.node AND c.part = iif(p.path = 'push', 'kv_status read -> head apply (push)',
+    (SELECT mean_ms FROM c WHERE c.node = n.node AND c.part = iif(p.path = 'push', 'kv_status read -> head apply (push)',
        'runner poll -> head apply (pipe)')) AS d3,
-    (SELECT mean_ms FROM c WHERE c.node = p.node AND c.part = 'write request -> send done (each send)') AS b,
-    p.path
-  FROM pth p LEFT JOIN _atom_hd_c cc USING (node)
+    (SELECT mean_ms FROM c WHERE c.node = n.node AND c.part = 'write request -> send done (each send)') AS b,
+    p.path, b.source AS b_source, b.sends AS b_sends, b.queued AS b_queued,
+    iif(b.runner_only, 'sends run in the runner (ATOM_PD_SEND_PROCESS=0): no pd.listen.release span there',
+        'no pd.listen.release span: no send process of this node heard a release in the window') AS no_rel
+  FROM nd n LEFT JOIN pth p USING (node) LEFT JOIN _atom_hd_c cc USING (node) LEFT JOIN _atom_hd_b b USING (node)
 ),
 a AS (
   SELECT 'gauge' AS k, 30 AS ord, (SELECT ms FROM tot WHERE definition = 'Little on the gauge') AS t
@@ -328,22 +347,32 @@ SELECT NULL, 2, 'hold per finished request, leg request-seconds (all legs)',
 UNION ALL
 SELECT node, 10, 'C  write request -> release (stage hearing releases)', c_ms, 'spans, profiling window',
   iif(c_status = 'measured', 'first write request -> last release of each request, ' || c_reason
-      || '; the sends run inside it (M)', 'not measured (' || coalesce(c_reason, 'no write request -> release') || ')')
+      || '; the sends run inside it (M)', 'not measured (' || coalesce(c_reason, iif(path IS NULL, no_rel, NULL),
+      'no write request -> release') || ')')
 FROM st
 UNION ALL
-SELECT node, 11, '   B  write request -> send done (each send, all stages)', b, 'spans, profiling window',
-  'pd.xfer queue + write per send (M); the last of a request''s sends is later' FROM st
+SELECT node, 11, '   B  write request -> send done (each send, all stages)', b,
+  CASE WHEN b IS NOT NULL AND b_source = 'tracepoints' THEN 'spans + ROCm/ATOM#4348 tracepoints (queue), profiling window'
+    WHEN b IS NOT NULL AND b_source = 'spans + tracepoints'
+      THEN 'spans + ROCm/ATOM#4348 tracepoints (some queues), profiling window'
+    ELSE 'spans, profiling window' END,
+  iif(b IS NULL, atom_pd_send_unmeasured() || iif(coalesce(b_sends, 0) = 0, ' (no send in the window)',
+      printf(' (%d sends, none with a queue wait)', b_sends)),
+      'pd.xfer queue + write per send (M); the last of a request''s sends is later'
+      || iif(b_queued < b_sends, printf('; %d of %d sends with a queue wait', b_queued, b_sends), '')) FROM st
 UNION ALL
 SELECT node, 20, 'D1 release -> report', d1, 'spans, profiling window', 'pd.listen.release -> next pd.report end (M)'
-FROM st
+FROM st WHERE path IS NOT NULL
 UNION ALL
 SELECT node, 21, 'D2 report -> picked up (' || path || ')', d2, 'spans, profiling window',
-  iif(path = 'push', 'the head''s next kv_status read (M)', 'the stage runner''s next pd.poll_done, between its forwards (M)') FROM st
+  iif(path = 'push', 'the head''s next kv_status read (M)', 'the stage runner''s next pd.poll_done, between its forwards (M)')
+FROM st WHERE path IS NOT NULL
 UNION ALL
 SELECT node, 22, 'D3 picked up -> applied at the head', d3, 'spans, profiling window',
-  'the head''s next poll.apply after the pickup (M)' FROM st
+  'the head''s next poll.apply after the pickup (M)' FROM st WHERE path IS NOT NULL
 UNION ALL
-SELECT node, 23, 'D  release -> applied at the head', d1 + d2 + d3, 'spans, profiling window', NULL FROM st
+SELECT node, 23, 'D  release -> applied at the head', d1 + d2 + d3, 'spans, profiling window',
+  iif(path IS NULL, 'not measured (' || no_rel || ')', NULL) FROM st
 UNION ALL
 SELECT st.node, a.ord, 'A  P finish -> the decode''s write request (rest of the ' || a.k || ' total)',
   iif(st.c_status = 'measured', a.t - st.c_ms - (d1 + d2 + d3), NULL), 'total - C - D',
@@ -351,11 +380,11 @@ SELECT st.node, a.ord, 'A  P finish -> the decode''s write request (rest of the 
       'not split: router, decode admission and its write request (D, residual)',
       'the same against the leg request-seconds total (D, residual)')
     ELSE 'not measured: C is not measured, A would absorb it (see A + C)' END
-FROM st, a
+FROM st, a WHERE st.path IS NOT NULL
 UNION ALL
 SELECT st.node, a.ord + 2, 'A + C  P finish -> the last release (rest of the ' || a.k || ' total)', a.t - (d1 + d2 + d3),
   'total - D', 'C not measured: A and C together (D, residual)'
-FROM st, a WHERE st.c_status IS NULL OR st.c_status != 'measured'
+FROM st, a WHERE st.path IS NOT NULL AND (st.c_status IS NULL OR st.c_status != 'measured')
 ORDER BY node, ord;
 
 -- Per part: measured or not, and why.
@@ -363,15 +392,25 @@ CREATE PERFETTO TABLE atom_hold_status(part STRING, status STRING, reason STRING
 SELECT 'hold per finished request (engine metrics)' AS part,
   iif((SELECT count(*) FROM atom_hold_metrics) > 0, 'measured', 'not measured') AS status,
   CASE WHEN (SELECT count(*) FROM _atom_hd_metric) = 0 THEN 'no scheduler (engine metrics) process with requests_deferred_free / requests finished/s'
-    WHEN (SELECT count(*) FROM atom_hold_metrics) = 0 THEN 'no finished requests in the window'
+    WHEN NOT EXISTS (SELECT 1 FROM _atom_hd_metric WHERE track = 'requests finished/s')
+      THEN 'no requests finished/s track (atom:requests_finished_total absent from the scrape)'
+    WHEN NOT EXISTS (SELECT 1 FROM _atom_hd_metric WHERE track = 'requests finished/s' AND mean > 0)
+      THEN 'no finished requests in the window'
+    WHEN (SELECT count(*) FROM atom_hold_metrics) = 0
+      THEN 'no requests_deferred_free gauge (atom:requests_deferred_free) and no deferred free held leg=* tracks '
+        || '(atom:requests_deferred_free_seconds_total, ROCm/ATOM#4369 (open))'
     WHEN (SELECT count(*) FROM atom_hold_metrics WHERE definition GLOB 'leg*') = 0
-      THEN 'only the gauge: no deferred free held leg=* tracks (the engine or the kit''s scrape list has no per-leg request-seconds)'
+      THEN 'only the gauge: no deferred free held leg=* tracks (needs atom:requests_deferred_free_seconds_total, '
+        || 'ROCm/ATOM#4369 (open))'
   END AS reason
 UNION ALL
 SELECT 'hand-off steps (spans)',
   iif((SELECT count(*) FROM _atom_hd_relproc) > 0 AND (SELECT count(*) FROM _atom_hd_ev WHERE kind = 'apply') > 0, 'measured', 'not measured'),
-  CASE WHEN (SELECT count(*) FROM atom_span WHERE role = 'pd_send') = 0 THEN 'no pd-send spans in the window'
-    WHEN (SELECT count(*) FROM _atom_hd_relproc) = 0 THEN 'no pd.listen.release span: no send process heard a release in the window'
+  CASE WHEN (SELECT count(*) FROM _atom_hd_relproc) = 0 THEN
+      CASE WHEN (SELECT count(*) FROM _atom_hd_sendproc) = 0 THEN 'no pd-send spans in the window'
+        WHEN NOT EXISTS (SELECT 1 FROM _atom_hd_sendproc WHERE role = 'pd_send')
+          THEN 'sends run in the runner (ATOM_PD_SEND_PROCESS=0): no listener or report spans there'
+        ELSE 'no pd.listen.release span: no send process heard a release in the window' END
     WHEN (SELECT count(*) FROM _atom_hd_ev WHERE kind = 'apply') = 0 THEN 'no poll.apply on the PP head of that node (no head spans)'
     WHEN (SELECT count(*) FROM atom_hold_path WHERE path = 'unknown') > 0 THEN 'path unknown: neither pd.poll_done nor pd.report.push'
   END
@@ -381,7 +420,13 @@ SELECT 'write request -> release (spans)' || iif((SELECT count(*) FROM _atom_hd_
 FROM _atom_hd_c
 UNION ALL
 SELECT 'send done per request (spans)', 'not measured',
-  'needs a per-request key on pd.xfer and the write requests across stages; B is per send';
+  'needs a per-request key on pd.xfer and the write requests across stages; B is per send'
+UNION ALL
+SELECT 'push frames: a site''s own (overlay)', 'not measured',
+  'no overlay on this engine build: the push in the send processes'' stacks is ATOM main''s PPKVStatusPusher only; a '
+    || 'site''s own push frame needs an atom_overlay_pattern (hold, push frame) row'
+WHERE EXISTS (SELECT 1 FROM atom_hold_push_stacks WHERE samples > 0)
+  AND NOT EXISTS (SELECT 1 FROM atom_overlay_pattern WHERE module = 'hold' AND kind = 'push frame');
 
 -- When the gauge is read: each metrics push (loop.metrics) since the last collect.postprocess,
 -- and the share within 20 ms, beside random instants (from the collect gaps).

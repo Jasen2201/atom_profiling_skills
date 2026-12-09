@@ -4,28 +4,21 @@
 --
 -- atom.decode_bins: decode step time by batch N, per decode node, over the
 -- verdict's 10 s intervals (atom_v_decode_iv). An interval's N is its mean
--- (rows / batches) and it goes whole to that N's bin, as the campaign's
--- dec_summary.py does. Bins: [0,64), [64,96), [96,112), then 8 wide
+-- (rows / batches) and it goes whole to that N's bin. Bins: [0,64), [64,96), [96,112), then 8 wide
 -- (atom_decode_bins); 8 wide everywhere for the node speed index
 -- (atom_decode_cells, see decode_index.py). wall = dt / steps; fwd = TP rank 0's
 -- GPU forward per step; fwd_max = the slowest TP rank's (rank skew); gap =
--- wall - fwd; padding = CUDA-graph bucket - N, priced at the run's fwd-vs-N slope.
+-- wall - fwd. CUDA-graph padding needs each server's graph sizes (its launch
+-- facts): verdict.py's D3 prices it, not this module.
 
 INCLUDE PERFETTO MODULE atom.verdict;
 
--- The decode's CUDA-graph batch sizes: a step at N rows replays the next size
--- up. Same list as verdict.py D_CG.
-CREATE PERFETTO TABLE atom_decode_cg(size LONG) AS
-SELECT column1 AS size FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13), (14),
-  (15), (16), (18), (20), (22), (24), (26), (28), (30), (32), (36), (40), (44), (48), (52), (56), (60), (64), (72),
-  (80), (88), (96), (104), (112), (120), (128), (144), (160), (176), (192));
-
 -- Per decode node and interval: steps, N, wall / forward ms per step, the
 -- slowest rank's forward (when the trace has every rank), context tokens per
--- row, KV usage at the interval end, CUDA-graph padding rows, and its bins.
+-- row, KV usage at the interval end, and its bins.
 CREATE PERFETTO TABLE atom_decode_iv_n(
   node STRING, ts LONG, dt DOUBLE, steps DOUBLE, rows DOUBLE, batches DOUBLE, n DOUBLE, wall_ms DOUBLE,
-  fwd_ms DOUBLE, fwd_max_ms DOUBLE, ctx_tok DOUBLE, kv_usage DOUBLE, pad_rows DOUBLE,
+  fwd_ms DOUBLE, fwd_max_ms DOUBLE, ctx_tok DOUBLE, kv_usage DOUBLE,
   bin_lo LONG, bin_hi LONG, cell_lo LONG
 ) AS
 WITH r AS (
@@ -56,7 +49,6 @@ i AS (
   WHERE d.steps_per_s > 0
 )
 SELECT i.*,
-  coalesce((SELECT min(size) FROM atom_decode_cg WHERE size >= i.n), (SELECT max(size) FROM atom_decode_cg)) - i.n AS pad_rows,
   CASE WHEN n < 64 THEN 0 WHEN n < 96 THEN 64 WHEN n < 112 THEN 96 ELSE 8 * CAST(n / 8 AS INT) END AS bin_lo,
   CASE WHEN n < 64 THEN 64 WHEN n < 96 THEN 96 WHEN n < 112 THEN 112 ELSE 8 * CAST(n / 8 AS INT) + 8 END AS bin_hi,
   8 * CAST(n / 8 AS INT) AS cell_lo
@@ -73,18 +65,17 @@ SELECT iif(count(*) > 2 AND sum((n - mx) * (n - mx)) > 0, sum((n - mx) * (fwd_ms
   AS beta_ms_per_row, count(*) AS intervals
 FROM p;
 
--- Per decode node and N bin (node 'all': every decode pooled, the campaign's
--- table). time_share = the bin's share of the node's window time; n = rows /
--- batches; pad_rows step-weighted over intervals (bucket of the interval's mean N).
+-- Per decode node and N bin (node 'all': every decode pooled). time_share = the bin's share of the node's window
+-- time; n = rows / batches.
 CREATE PERFETTO TABLE atom_decode_bins(
   node STRING, bin_lo LONG, bin_hi LONG, intervals LONG, dt_s DOUBLE, time_share DOUBLE, steps DOUBLE,
   fwd_steps DOUBLE, n DOUBLE, wall_ms DOUBLE, fwd_ms DOUBLE, gap_ms DOUBLE, us_per_seq_step DOUBLE,
-  pad_rows DOUBLE, pad_ms DOUBLE, fwd_max_ms DOUBLE, rank_skew_ms DOUBLE, ctx_k DOUBLE, kv_usage DOUBLE
+  fwd_max_ms DOUBLE, rank_skew_ms DOUBLE, ctx_k DOUBLE, kv_usage DOUBLE
 ) AS
 WITH a AS (
   SELECT * FROM atom_decode_iv_n WHERE n IS NOT NULL
   UNION ALL
-  SELECT 'all' AS node, ts, dt, steps, rows, batches, n, wall_ms, fwd_ms, fwd_max_ms, ctx_tok, kv_usage, pad_rows,
+  SELECT 'all' AS node, ts, dt, steps, rows, batches, n, wall_ms, fwd_ms, fwd_max_ms, ctx_tok, kv_usage,
     bin_lo, bin_hi, cell_lo
   FROM atom_decode_iv_n WHERE n IS NOT NULL
 ),
@@ -93,15 +84,14 @@ g AS (
     sum(iif(fwd_ms IS NOT NULL, steps, 0)) AS fwd_steps, sum(rows) / sum(batches) AS n,
     1000.0 * sum(dt) / sum(steps) AS wall_ms,
     sum(fwd_ms * steps) / sum(iif(fwd_ms IS NOT NULL, steps, NULL)) AS fwd_ms,
-    sum(pad_rows * steps) / sum(steps) AS pad_rows,
     sum(fwd_max_ms * steps) / sum(iif(fwd_max_ms IS NOT NULL, steps, NULL)) AS fwd_max_ms,
     sum(ctx_tok * rows) / sum(iif(ctx_tok IS NOT NULL, rows, NULL)) / 1e3 AS ctx_k,
     sum(kv_usage * dt) / sum(iif(kv_usage IS NOT NULL, dt, NULL)) AS kv_usage
   FROM a GROUP BY node, bin_lo
 )
 SELECT node, bin_lo, bin_hi, intervals, dt_s, dt_s / sum(dt_s) OVER (PARTITION BY node) AS time_share, steps,
-  fwd_steps, n, wall_ms, fwd_ms, wall_ms - fwd_ms AS gap_ms, 1000.0 * wall_ms / n AS us_per_seq_step, pad_rows,
-  pad_rows * (SELECT beta_ms_per_row FROM atom_decode_slope) AS pad_ms, fwd_max_ms, fwd_max_ms - fwd_ms AS rank_skew_ms,
+  fwd_steps, n, wall_ms, fwd_ms, wall_ms - fwd_ms AS gap_ms, 1000.0 * wall_ms / n AS us_per_seq_step,
+  fwd_max_ms, fwd_max_ms - fwd_ms AS rank_skew_ms,
   ctx_k, kv_usage
 FROM g ORDER BY node = 'all', node, bin_lo;
 

@@ -244,21 +244,20 @@ def cmd_import_kit(args) -> int:
     return 0
 
 
-def cmd_import_headbench(args) -> int:
-    from atom.sysprof.importers.headbench import import_head_bench
 
-    for note in import_head_bench(args.run_out, args.out):
-        print(note)
-    return 0
-
-
-MODULE_CMDS = ("capacity", "sessions", "storeload")  # their own CLIs: python -m atom.sysprof <name> = -m atom.sysprof.<name>
+MODULE_CMDS = ("capacity", "pointsum", "sessions", "storeload")  # their own CLIs: = python -m atom.sysprof.<name>
 
 
 def cmd_module(args) -> int:
     import importlib
 
     return importlib.import_module(f"atom.sysprof.{args.cmd}").main(args.rest)
+
+
+def cmd_convert_kit(args) -> int:
+    from atom.sysprof import convert
+
+    return convert.main(args.rest)
 
 
 def cmd_export_run(args) -> int:
@@ -269,10 +268,16 @@ def cmd_export_run(args) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "profile":  # the harness: its own command line (stdlib only but its analyze)
+        from atom.sysprof.harness.cli import main as profile_main
+
+        return profile_main(argv[1:])
     if argv and argv[0] in MODULE_CMDS:  # every argument is the module's, --help too
         import importlib
 
         return importlib.import_module(f"atom.sysprof.{argv[0]}").main(argv[1:])
+    if argv and argv[0] == "convert-kit":  # its own CLI too (atom.sysprof.convert)
+        return cmd_convert_kit(argparse.Namespace(rest=argv[1:]))
     ap = argparse.ArgumentParser(prog="python -m atom.sysprof")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("card", help="print the bottleneck card of a trace")
@@ -292,10 +297,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--labels", help="comma-separated names, one per trace")
     p.add_argument("--min-rel", type=float, default=0.03, help="smallest relative change shown (default 0.03)")
     p.add_argument("--top", type=int, default=25, help="rows per section (0 = all)")
-    p.add_argument("--no-kit", action="store_true", help="do not read the kit point.json the trace names")
-    p.add_argument("--stage-ref", help="T1 reference JSON (atom.stagefit) for the producer noise band "
+    p.add_argument("--no-kit", action="store_true",
+                   help="do not read the run dir the trace names (a kit run's sweep env and launch argv)")
+    p.add_argument("--stage-ref", help="stage-fit reference JSON (atom.stagefit) for the producer noise band "
                                        "(default: $ATOM_SYSPROF_STAGE_REF)")
-    p.add_argument("--decode-ref", help="T10 reference JSON (decode_index) for the decode noise band "
+    p.add_argument("--decode-ref", help="decode-index reference JSON (decode_index) for the decode noise band "
                                         "(default: $ATOM_SYSPROF_DECODE_REF)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_compare)
@@ -303,12 +309,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("trace")
     p.add_argument("-o", "--out-dir", required=True)
     p.add_argument("--ceiling", type=float, default=None,
-                   help="producer computed tok/s at full steps (default: the run's own: its full-feed rate at F = 1, "
-                        "else the T1 fit, else the legacy 87,459)")
+                   help="producer computed tok/s at full steps (default: the run's own: its capacity C, its full-feed "
+                        "rate at F = 1, else the stage fit; without them the ceiling and the spare read against it are "
+                        "not measured)")
+    p.add_argument("--held-ok", type=float, default=None,
+                   help="D7's decode prefix held threshold (default 0.73, calibrated on one workload, not derived)")
     p.add_argument("--spans", help="a spans trace of the same point (export-run --cut): judges host pacing (P5) and GC (P9)")
     p.add_argument("--register", help="a register Markdown file: each failing criterion names the rows (levers) it maps to")
-    p.add_argument("--stage-ref", help="atom.stagefit reference JSON (T1): per-token ratio of the producer stages (P7)")
-    p.add_argument("--decode-ref", help="decode_index reference JSON (T10): decode node speed index (D6)")
+    p.add_argument("--stage-ref", help="atom.stagefit reference JSON: per-token ratio of the producer stages (P7)")
+    p.add_argument("--decode-ref", help="decode_index reference JSON: decode node speed index (D6)")
     p.set_defaults(fn=cmd_verdict)
     for name, what in (
         ("capacity", ("capacity ledger of a point: pass-time fit, ceilings A / C / B1 / B2, closed loop, Store shrink "
@@ -317,6 +326,8 @@ def main(argv: list[str] | None = None) -> int:
                       "[--records F] [--window T0:T1] [--json])")),
         ("storeload", ("Store load path per request from the producer's log (RUN --point P | --window-from E0 "
                        "--window-to E1; [--skip-s S] [--json])")),
+        ("pointsum", "a sysprof run's point summary, sysprof-point.json (RUN --point P [--write] [--json])"),
+        ("profile", "the harness: init, env, plan, check, run, observe, resume, status, down, analyze (stdlib only)"),
     ):
         p = sub.add_parser(name, help=what, add_help=False)
         p.add_argument("rest", nargs=argparse.REMAINDER)
@@ -326,9 +337,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=9001)
     p.add_argument("--ip-address", default="127.0.0.1", help="bind address (default 127.0.0.1)")
     p.set_defaults(fn=cmd_serve)
-    p = sub.add_parser("export-run", help="a run dir (kit files and/or sysprof/<host>/ node dirs) -> one trace")
+    p = sub.add_parser("export-run", help="a run dir (run.json or kit files, and/or sysprof/<node>/ dirs) -> one trace")
     p.add_argument("run")
-    p.add_argument("--point", help="kit point (points/<P>/): include everything import-kit writes")
+    p.add_argument("--point", help="the run's point (points/<P>/): include everything the run importer writes")
     p.add_argument("-o", "--out", required=True, help="output .pftrace (.gz compresses)")
     p.add_argument("--window-from", type=float, help="without --point: profiling window start, epoch s")
     p.add_argument("--window-to", type=float, help="without --point: profiling window end, epoch s")
@@ -345,14 +356,15 @@ def main(argv: list[str] | None = None) -> int:
                    help="worker processes for the aggregates and the sample scans (default: CPUs allowed, at most "
                         "8, minus 1; 1 = in-process)")
     p.set_defaults(fn=cmd_export_run)
+    p = sub.add_parser("convert-kit", add_help=False,
+                       help=("one point of a perf-kit run as a sysprof run dir, raw streams symlinked (KIT_RUN "
+                             "--point P -o RUN [--cut A:B|window] [--pad S] [--keep] [--interactivity FILE])"))
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_convert_kit)
     p = sub.add_parser("import-kit", help="convert a perf-kit run directory into a run trace")
     p.add_argument("run")
     p.add_argument("point")
     p.add_argument("out")
     p.set_defaults(fn=cmd_import_kit)
-    p = sub.add_parser("import-headbench", help="convert a CPU head bench run (sysprof copy) into a trace")
-    p.add_argument("run_out")
-    p.add_argument("out")
-    p.set_defaults(fn=cmd_import_headbench)
     args = ap.parse_args(argv)
     return args.fn(args)

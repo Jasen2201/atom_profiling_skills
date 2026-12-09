@@ -2,16 +2,15 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Producer stage time normalized by load composition (sysprof T1).
+"""Producer stage time normalized by load composition (the stage reference).
 
 Is a PP stage slower because of its node / kernel path, or only because its
 steps carried other tokens and context? Per stage, ``t_step = a + b*tok +
 c*ctx`` is fitted on the pooled 30 s intervals of reference runs (``atom.stagefit``;
-unweighted least squares, one point per interval, as the campaign's
-stage_fit.py). A run's ratio is each interval's measured ms/step over the
+unweighted least squares, one point per interval). A run's ratio is each interval's measured ms/step over the
 prediction at its own tok/step and ctx/step: median and IQR per stage, and for
 the binding stages (the reference's heaviest) their mean ms/step against the
-fit of that mean. ``matched`` is the model-free check (refute-producer/match.py):
+fit of that mean. ``matched`` is the model-free check:
 each interval over the mean of the reference intervals within +-400 tok/step and
 +-40K ctx/step, the run's own intervals left out. The intercept a is a step's
 fixed cost: a pass that is not full pays it for the tokens it did not carry,
@@ -34,7 +33,7 @@ from pathlib import Path
 
 FULL_STEP_TOK = 16384.0  # tokens per step when the run dir does not say (older builds)
 BINDING_SHARE = 0.97  # binding stages: reference mean ms/step >= this x the heaviest stage's
-MATCH_DTOK, MATCH_DCTX, MATCH_MIN = 400.0, 40000.0, 3  # match.py's window and its minimum matches
+MATCH_DTOK, MATCH_DCTX, MATCH_MIN = 400.0, 40000.0, 3  # the matched check's window and its minimum matches
 
 
 def _rows(tp, sql: str) -> list[dict]:
@@ -45,21 +44,39 @@ def _include(tp) -> None:
     tp.query("INCLUDE PERFETTO MODULE atom.stagefit")
 
 
+MNBT_DEFAULT = 16384.0  # ATOM main's --max-num-batched-tokens default (engine/arg_utils.py)
+
+
 def token_budget(run: str | None) -> tuple[float | None, str]:
-    """The producer's tokens per step (max-num-batched-tokens) from the run's p/env.txt, else kit.env's P_MNBT;
-    (None, "") when neither says. verdict.py's P3 reads it the same way."""
-    for name, pat in (("p/env.txt", r"max-num-batched-tokens[ =](\d+)"), ("kit.env", r"P_MNBT=(\d+)")):
+    """The producer's tokens per step (--max-num-batched-tokens) from its launch argv (the run's RunSource: a skill
+    run's launch snapshot, a kit run's p/env.txt ARGS line, else the kit's P_MNBT); a skill run's full argv without
+    the flag is ATOM main's default. (None, "") when nothing says. verdict.py's P3 reads it the same way."""
+    from atom.sysprof.runsrc import open_run
+
+    try:
+        src = open_run(run) if run else None
+    except (OSError, ValueError):
+        return None, ""
+    snap = src.launch("prefill") if src else None
+    argv = [str(x) for x in (snap or {}).get("argv") or []]
+    for i, a in enumerate(argv):
+        v = a.partition("=")[2] if a.startswith("--max-num-batched-tokens=") else (
+            argv[i + 1] if a == "--max-num-batched-tokens" and i + 1 < len(argv) else None)
+        if v and v.isdigit():
+            return float(v), snap["source"]
+    if src is not None and src.schema == "kit":
         try:
-            m = re.search(pat, (Path(run) / name).read_text(errors="replace")) if run else None
+            m = re.search(r"P_MNBT=(\d+)", (Path(run) / "kit.env").read_text(errors="replace"))
         except OSError:
-            continue
-        if m:
-            return float(m.group(1)), name
+            m = None
+        return (float(m.group(1)), "kit.env") if m else (None, "")
+    if argv:
+        return MNBT_DEFAULT, f"ATOM main's default (no --max-num-batched-tokens in {snap['source']})"
     return None, ""
 
 
 def identity(tp) -> dict:
-    """The trace's kit run, point and producer node; label = '<run dir>/<point>'."""
+    """The trace's run, point and producer node; label = '<run dir>/<point>'."""
     c = _rows(tp, "SELECT EXTRACT_ARG(arg_set_id, 'debug.run') AS run, EXTRACT_ARG(arg_set_id, 'debug.point') AS point "
                   "FROM slice WHERE name = 'atom.contract' LIMIT 1")
     n = _rows(tp, "SELECT DISTINCT substr(name, 1, instr(name, ' · ') - 1) AS node FROM process "
@@ -98,7 +115,7 @@ def _pred(f: dict, tok: float, ctx: float) -> float:
 
 
 def _summary(q: list[float], method: str = "inclusive") -> dict:
-    """Median and IQR; 'inclusive' is numpy's default (stage_fit.py), 'exclusive' statistics' (match.py)."""
+    """Median and IQR; 'inclusive' is numpy's default (the ratios), 'exclusive' statistics' (the matched check)."""
     if not q:
         return {"n": 0, "ratio": None, "q25": None, "q75": None, "mean": None}
     lo, _, hi = statistics.quantiles(q, n=4, method=method) if len(q) > 1 else (q[0], q[0], q[0])

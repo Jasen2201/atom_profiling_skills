@@ -17,17 +17,24 @@ or GIL release. It never raises: an a or b of None counts as 0, and a note
 with any other non-int is lost. A site runs at most ~1K times a second, never
 per block or token, never in compiled or captured-graph code.
 
+ROCm/ATOM#4348 (open) carries this API as `atom.utils.tracepoints` with the
+same kind numbers; the hook arms that module first. This file is an older
+tree's patch and the decoder's source of kind names.
+
 Ids. `seq.id` is unique within one server launch only, so a note passes it as
 is and a reader qualifies it by the process life the note came from (host, pid,
 start ticks, which `INSTANCE` hashes). An id that crosses processes or nodes is
-a `key`: a P->D transfer is key(producer IP, transfer_id), transfer_id being the
-producer head's seq.id, which P's handoff params carry to D and D echoes in each
-write request.
+a `key`: a P->D transfer is key(producer IP, transfer_id) in this patch and
+key(producer IP, producer base handshake port, transfer_id) in #4348 (the port
+tells apart producers sharing a host), transfer_id being the producer head's
+seq.id, which P's handoff params carry to D and D echoes in each write request.
 
 Kinds (the ring stores the number: never renumber one). a, b:
   REQ_ARRIVE     EngineCore (P head, D): seq.id, key(external request id)
-  REQ_ADMIT      EngineCore: seq.id, tokens it computes (blocks allocated)
-  PP_BATCH       P head: metadata batch seq, rows (sent to every stage)
+  REQ_ADMIT      EngineCore: seq.id, tokens it computes (blocks allocated); on D
+                 (#4348) the tokens it must receive
+  PP_BATCH       P head: metadata batch seq, rows (sent to every stage; #4348
+                 notes it before the first send)
   PP_STAGE_RECV  P stage k: metadata batch seq, k
   PP_STAGE_DONE  P stage k: metadata batch seq (its forward RPC answered)
   RPC_ENQ        EngineCore: forward delta seq, key(method) (`call_func` RPCs)
@@ -35,10 +42,13 @@ Kinds (the ring stores the number: never renumber one). a, b:
   PD_SUBMIT      P stage / pd-send: xfer key, blocks (write request received)
   PD_EXEC        P stage / pd-send: xfer key, blocks (a send worker took it)
   PD_DONE        P stage / pd-send: xfer key, ok (written, write-done handed off)
+                 (#4348: b = consumer TP rank << 32 | blocks or ok: each D TP rank
+                 sends its own write request; a reader takes b < 2^32 as rank 0)
   D_LANDED       D: seq.id, own prefix hit tokens << 32 | prompt tokens (KV landed, first decode)
   D_FIRST        EngineCore: seq.id (first token; on the P head: the prefill's)
   PD_HANDOFF     P head: seq.id, xfer key (prefill done, handoff params built)
-  D_RECV         D: xfer key, seq.id (blocks allocated for the receive)
+  D_RECV         D: xfer key, seq.id (blocks allocated for the receive; #4348:
+                 only with a transfer id, again on a re-admission after preemption)
   PD_NOTIFY      pd-send notifier: sends still queued (one notification sent)
 The batch seq is the metadata fan-out's `BlockTableDelta.seq`, which every stage
 decodes; the forward delta seq is the worker channel's, which an RPC that is not

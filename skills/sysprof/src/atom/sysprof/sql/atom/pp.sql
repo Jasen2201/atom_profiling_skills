@@ -5,14 +5,18 @@
 -- atom.pp: PP stage parts and pd-send phases (engine metrics, ~10 s samples).
 -- Device parts (compute, upstream wait) and host parts overlap in time: the
 -- host prepares the next batch while the device runs, so they are separate
--- ledgers. "busy" = compute + upstream wait, which is NOT compute.
+-- ledgers. "busy" = compute + upstream wait, which is NOT compute. Without the
+-- pp-stage family (atom:pp_stage_*, ROCm/ATOM#4369) a stage may
+-- carry only the device timer's busy share (busy_upper: an upper bound of compute,
+-- compute / upstream_wait / idle NULL). pd-send ms/send mixes ok and failed sends.
 
 INCLUDE PERFETTO MODULE atom.base;
 
 CREATE PERFETTO TABLE atom_pp_stage(
   stage LONG, compute DOUBLE, upstream_wait DOUBLE, idle DOUBLE, busy DOUBLE,
   host_prepare DOUBLE, host_launch DOUBLE, host_send DOUBLE, host_recv_wait DOUBLE,
-  pd_queue_ms DOUBLE, pd_write_ms DOUBLE, pd_notify_ms DOUBLE, pd_sends_per_s DOUBLE
+  pd_queue_ms DOUBLE, pd_write_ms DOUBLE, pd_notify_ms DOUBLE, pd_sends_per_s DOUBLE, busy_upper DOUBLE,
+  steps_per_s DOUBLE
 ) AS
 WITH m AS (
   SELECT CAST(substr(role, length('PP stage ') + 1, instr(substr(role, length('PP stage ') + 1), ' ') - 1) AS INT) AS stage,
@@ -33,15 +37,20 @@ SELECT stage,
   max(CASE WHEN track = 'pd-send queue ms/send' THEN mean END) AS pd_queue_ms,
   max(CASE WHEN track = 'pd-send write ms/send' THEN mean END) AS pd_write_ms,
   max(CASE WHEN track = 'pd-send notify ms/send' THEN mean END) AS pd_notify_ms,
-  max(CASE WHEN track = 'pd-send sends/s' THEN mean END) AS pd_sends_per_s
+  max(CASE WHEN track = 'pd-send sends/s' THEN mean END) AS pd_sends_per_s,
+  coalesce(max(CASE WHEN track = 'device: compute share' THEN mean END)
+             + max(CASE WHEN track = 'device: upstream wait share' THEN mean END),
+           max(CASE WHEN track = 'device: busy share (compute + upstream wait)' THEN mean END)) AS busy_upper,
+  max(CASE WHEN track = 'steps/s' THEN mean END) AS steps_per_s
 FROM m GROUP BY stage ORDER BY stage;
 
 -- Per PP stage: steps, GPU time per step (ratio of means: compute share /
 -- steps, the kit's point.md number; the per-interval track's mean is biased),
 -- and a downstream stage EngineCore loop's split of its wall time (loop_*
 -- parts sum to 1; NULL on stage 0, whose loop is the head). post: after the
--- send (the last stage: drafting, sampling, outputs). reporter_*: the last
--- stage's reporter thread (a background thread, not the loop).
+-- send (the last stage: drafting, sampling, outputs; on NCCL it holds the device
+-- wait). reporter_out_wait is a part of loop report + held, never added to the
+-- loop sum; an absent part (ack_wait on ATOM main) is NULL, not 0.
 CREATE PERFETTO TABLE atom_pp_stage_loop(
   stage LONG, steps_per_s DOUBLE, gpu_ms_per_step DOUBLE,
   loop_rpc DOUBLE, loop_idle DOUBLE, loop_meta DOUBLE, loop_kv DOUBLE, loop_report DOUBLE,

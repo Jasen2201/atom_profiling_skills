@@ -19,8 +19,11 @@
 INCLUDE PERFETTO MODULE atom.base;
 INCLUDE PERFETTO MODULE atom.requests;
 
--- pd-send workers per stage process: the tree's DEFAULT_SHARDED_STAGING_WORKERS
--- (kv_transfer/disaggregation/types.py); the kits do not set num_worker_threads.
+-- pd-send workers per sender pool: the tree's DEFAULT_SHARDED_STAGING_WORKERS
+-- (kv_transfer/disaggregation/types.py) when num_worker_threads is not set. A
+-- stage has one pool per (tp_rank, dp_rank) pd-send series when the engine labels
+-- them (the importer's 'pd-send sender pools' track), else one: utilization is
+-- over workers x pools.
 CREATE PERFETTO FUNCTION atom_agentx_pd_send_workers() RETURNS LONG AS SELECT 16;
 
 -- Every counter the hand-off series read, long form: metric key, part (stage,
@@ -51,7 +54,8 @@ WITH k AS (
         WHEN 'pd-send lookup seconds/s' THEN 'pd_busy_l'
         WHEN 'pd-send write seconds/s' THEN 'pd_write_l'
         WHEN 'pd-send notify seconds/s' THEN 'pd_busy_l'
-        WHEN 'pd-send sends/s' THEN 'pd_sends' END
+        WHEN 'pd-send sends/s' THEN 'pd_sends'
+        WHEN 'pd-send sender pools (tp_rank x dp_rank series)' THEN 'pd_pools' END
       WHEN i.role = 'decode engine (engine metrics)' THEN CASE i.track
         WHEN 'prompt tokens/s' THEN 'd_prompt'
         WHEN 'prefix cached tok/s' THEN 'd_cached'
@@ -67,9 +71,13 @@ WITH k AS (
         WHEN 'requests queued/s' THEN 'd_queued'
         WHEN 'prefix cache retained blocks' THEN 'd_retained'
         WHEN 'prefix cache evicted blocks/s' THEN 'd_evicted' END
-      WHEN i.role GLOB 'node (*' AND i.node GLOB 'D*' AND i.track GLOB 'rdma* rx GB/s' THEN 'd_rx'
-      WHEN i.role GLOB 'node (*' AND i.node GLOB 'D*' AND i.track GLOB 'rdma* tx GB/s' THEN 'd_tx'
-      WHEN i.role GLOB 'node (*' AND i.node GLOB 'P-*' AND i.track GLOB 'rdma* tx GB/s' THEN 'p_tx'
+      -- every NIC device of a decoding node, a decode or an aggregated server's (a host shared by several nodes
+      -- keeps its NICs on the host's process)
+      WHEN i.role GLOB 'node (*' AND (i.node GLOB 'D[0-9]*-*' OR i.node GLOB 'S[0-9]*-*') AND i.track GLOB '* rx GB/s'
+        THEN 'd_rx'
+      WHEN i.role GLOB 'node (*' AND (i.node GLOB 'D[0-9]*-*' OR i.node GLOB 'S[0-9]*-*') AND i.track GLOB '* tx GB/s'
+        THEN 'd_tx'
+      WHEN i.role GLOB 'node (*' AND i.node GLOB 'P-*' AND i.track GLOB '* tx GB/s' THEN 'p_tx'
       WHEN i.role = 'router (metrics)' AND i.track GLOB 'route decode/* per s' THEN 'r_decode'
       WHEN i.role = 'router (metrics)' AND i.track = 'route decode prefix match ratio sum/s' THEN 'r_match_sum'
       WHEN i.role = 'router (metrics)' AND i.track = 'route decode prefix matches/s' THEN 'r_match_n'
@@ -165,6 +173,7 @@ bp AS (
     sum(iif(metric = 'pd_write_l', value, NULL)) AS write_l,
     sum(iif(metric = 'pd_busy_l', value, NULL)) AS busy_l,
     sum(iif(metric = 'pd_sends', value, NULL)) AS sends,
+    sum(iif(metric = 'pd_pools', value, NULL)) AS pools,
     sum(iif(metric = 'd_prompt', value, NULL)) AS d_prompt,
     sum(iif(metric = 'd_cached', value, NULL)) AS d_cached,
     sum(iif(metric = 'd_finished', value, NULL)) AS d_finished,
@@ -193,9 +202,9 @@ agg AS (
     1 - max(compute) AS starved, 1 - max(iif(part = '0', compute, NULL)) AS stage0_idle,
     max(iif(part = '0' AND sends > 0, 1000 * queue_l / sends, NULL)) AS q0,
     max(iif(part = '0' AND sends > 0, 1000 * write_l / sends, NULL)) AS w0,
-    max(iif(part = '0', (busy_l + write_l) / atom_agentx_pd_send_workers(), NULL)) AS u0,
+    max(iif(part = '0', (busy_l + write_l) / (atom_agentx_pd_send_workers() * coalesce(pools, 1)), NULL)) AS u0,
     max(iif(sends > 0, 1000 * queue_l / sends, NULL)) AS qmax,
-    max((busy_l + write_l) / atom_agentx_pd_send_workers()) AS umax,
+    max((busy_l + write_l) / (atom_agentx_pd_send_workers() * coalesce(pools, 1))) AS umax,
     sum(d_prompt) AS d_prompt, sum(d_cached) AS d_cached, sum(d_finished) AS d_finished, sum(d_running) AS d_running,
     sum(d_waiting_kv) AS d_waiting_kv, min(1000.0 / d_steps) AS step_min, max(1000.0 / d_steps) AS step_max,
     sum(d_rows) AS d_rows, sum(d_batches) AS d_batches, sum(d_xfer_l) AS d_xfer_l, sum(d_xfers) AS d_xfers,
@@ -205,7 +214,7 @@ agg AS (
 ),
 r AS (
   SELECT (a.ts - w.wts) / w.bn AS bin, a.ttft_ms, a.dur, a.cached_tokens, a.isl
-  FROM atom_request a, w WHERE a.ts >= w.wts AND a.ts < w.wte AND a.ttft_ms > 0
+  FROM atom_request_ok a, w WHERE a.ts >= w.wts AND a.ts < w.wte AND a.ttft_ms > 0
 ),
 rr AS (SELECT r.*, row_number() OVER (PARTITION BY bin ORDER BY ttft_ms) AS rn, count(*) OVER (PARTITION BY bin) AS n FROM r),
 rs AS (
@@ -216,7 +225,7 @@ rs AS (
 ),
 fin AS (
   SELECT (a.ts + a.dur - w.wts) / w.bn AS bin, count(*) AS n
-  FROM atom_request a, w WHERE a.ts + a.dur >= w.wts AND a.ts + a.dur < w.wte GROUP BY 1
+  FROM atom_request_ok a, w WHERE a.ts + a.dur >= w.wts AND a.ts + a.dur < w.wte GROUP BY 1
 )
 SELECT bins.n AS bin, bins.n * $bin_s * 1.0 AS t_s,
   g.inflight AS inflight, 1.0 * rs.started / $bin_s AS started_per_s, 1.0 * fin.n / $bin_s AS finished_per_s,
@@ -226,7 +235,8 @@ SELECT bins.n AS bin, bins.n * $bin_s * 1.0 AS t_s,
   g.p_deferred_free AS p_deferred_free, iif(g.legs > 0, g.held_send, NULL) AS p_held_send, g.p_kv_held_share AS p_kv_held_share,
   g.starved AS p_starved, g.stage0_idle AS p_stage0_idle,
   g.q0 AS pd0_queue_ms, g.w0 AS pd0_write_ms, g.u0 AS pd0_util, g.qmax AS pd_queue_ms_max, g.umax AS pd_util_max,
-  g.d_cached / g.d_prompt AS d_hit, g.d_rx / g.d_finished AS pd_gb_per_req,
+  g.d_cached / g.d_prompt AS d_hit,
+  iif(EXISTS (SELECT 1 FROM process WHERE name GLOB 'P-* · *'), g.d_rx / g.d_finished, NULL) AS pd_gb_per_req,
   (g.d_prompt - g.d_cached) / g.d_finished / 1000.0 AS pd_new_ktok_per_req, g.d_finished AS d_finished_per_s,
   g.d_running AS d_running, g.d_waiting_kv AS d_waiting_kv, g.d_rows / g.d_batches AS d_batch,
   g.step_min AS d_step_ms_min, g.step_max AS d_step_ms_max,
@@ -241,8 +251,8 @@ ORDER BY bins.n;
 CREATE PERFETTO TABLE atom_agentx_minute AS SELECT * FROM atom_agentx_series(60);
 CREATE PERFETTO TABLE atom_agentx_10s AS SELECT * FROM atom_agentx_series(10);
 
--- Per decode node and minute: hit, rx, running, step, retention (g25-style slow
--- nodes show here as a step_ms gap at equal running).
+-- Per decode node and minute: hit, rx, running, step, retention (a slow decode
+-- node shows here as a step_ms gap at equal running).
 CREATE PERFETTO TABLE atom_agentx_decode_minute(
   bin LONG, node STRING, d_hit DOUBLE, rx_gbs DOUBLE, finished_per_s DOUBLE, running DOUBLE, waiting_kv DOUBLE,
   batch DOUBLE, step_ms DOUBLE, xfer_s DOUBLE, retention_s DOUBLE
@@ -297,12 +307,14 @@ CREATE PERFETTO TABLE atom_agentx_route_gap_minute AS SELECT * FROM atom_agentx_
 CREATE PERFETTO TABLE atom_agentx_pdsend_minute(
   bin LONG, stage LONG, sends_per_s DOUBLE, queue_ms DOUBLE, write_ms DOUBLE, util DOUBLE, device_compute DOUBLE
 ) AS
-WITH b AS (SELECT * FROM _atom_ax_bin60 WHERE metric IN ('pd_queue_l', 'pd_write_l', 'pd_busy_l', 'pd_sends', 'stage_compute'))
+WITH b AS (SELECT * FROM _atom_ax_bin60
+           WHERE metric IN ('pd_queue_l', 'pd_write_l', 'pd_busy_l', 'pd_sends', 'pd_pools', 'stage_compute'))
 SELECT bin, CAST(part AS INT) AS stage,
   max(iif(metric = 'pd_sends', value, NULL)) AS sends_per_s,
   1000 * max(iif(metric = 'pd_queue_l', value, NULL)) / max(iif(metric = 'pd_sends', value, NULL)) AS queue_ms,
   1000 * max(iif(metric = 'pd_write_l', value, NULL)) / max(iif(metric = 'pd_sends', value, NULL)) AS write_ms,
-  (max(iif(metric = 'pd_busy_l', value, NULL)) + max(iif(metric = 'pd_write_l', value, NULL))) / atom_agentx_pd_send_workers() AS util,
+  (max(iif(metric = 'pd_busy_l', value, NULL)) + max(iif(metric = 'pd_write_l', value, NULL)))
+    / (atom_agentx_pd_send_workers() * coalesce(max(iif(metric = 'pd_pools', value, NULL)), 1)) AS util,
   max(iif(metric = 'stage_compute', value, NULL)) AS device_compute
 FROM b GROUP BY bin, part ORDER BY bin, stage;
 
@@ -313,20 +325,21 @@ CREATE PERFETTO TABLE atom_agentx_pdsend_stage(
 ) AS
 WITH pm AS (
   SELECT metric, part, sum(value * dur) / sum(dur) AS v FROM _atom_ax_iv
-  WHERE metric IN ('pd_queue_l', 'pd_write_l', 'pd_busy_l', 'pd_sends') GROUP BY track_id
+  WHERE metric IN ('pd_queue_l', 'pd_write_l', 'pd_busy_l', 'pd_sends', 'pd_pools') GROUP BY track_id
 ),
 mp AS (SELECT metric, part, sum(v) AS v FROM pm GROUP BY metric, part)
 SELECT CAST(part AS INT) AS stage,
   max(iif(metric = 'pd_sends', v, NULL)) AS sends_per_s,
   1000 * max(iif(metric = 'pd_queue_l', v, NULL)) / max(iif(metric = 'pd_sends', v, NULL)) AS queue_ms,
   1000 * max(iif(metric = 'pd_write_l', v, NULL)) / max(iif(metric = 'pd_sends', v, NULL)) AS write_ms,
-  (max(iif(metric = 'pd_busy_l', v, NULL)) + max(iif(metric = 'pd_write_l', v, NULL))) / atom_agentx_pd_send_workers() AS util
+  (max(iif(metric = 'pd_busy_l', v, NULL)) + max(iif(metric = 'pd_write_l', v, NULL)))
+    / (atom_agentx_pd_send_workers() * coalesce(max(iif(metric = 'pd_pools', v, NULL)), 1)) AS util
 FROM mp GROUP BY part ORDER BY stage;
 
 -- Window means (ratios of means), one row: the numbers of the card's
 -- 'AgentX handoff' section. inflight = the client's time-weighted mean;
 -- inflight_little = finished/s x mean latency. pd_gb_per_req = the decodes' NIC
--- rx over the window / requests finished in it (see the approximation above).
+-- rx over the window / requests finished in it (see above; NULL without a producer).
 CREATE PERFETTO TABLE atom_agentx_summary(
   window_s DOUBLE, tok_s_gpu DOUBLE, requests LONG, finished_per_s DOUBLE, inflight DOUBLE, inflight_little DOUBLE,
   latency_mean_s DOUBLE, ttft_mean_s DOUBLE, d_hit DOUBLE, pd_gb_per_req DOUBLE, pd_new_ktok_per_req DOUBLE,
@@ -347,8 +360,9 @@ st AS (
     max(iif(metric = 'stage_compute', v, NULL)) AS compute,
     1000 * max(iif(metric = 'pd_queue_l', v, NULL)) / max(iif(metric = 'pd_sends', v, NULL)) AS q,
     1000 * max(iif(metric = 'pd_write_l', v, NULL)) / max(iif(metric = 'pd_sends', v, NULL)) AS wr,
-    (max(iif(metric = 'pd_busy_l', v, NULL)) + max(iif(metric = 'pd_write_l', v, NULL))) / atom_agentx_pd_send_workers() AS u
-  FROM mp WHERE metric IN ('stage_compute', 'pd_queue_l', 'pd_write_l', 'pd_busy_l', 'pd_sends') GROUP BY part
+    (max(iif(metric = 'pd_busy_l', v, NULL)) + max(iif(metric = 'pd_write_l', v, NULL)))
+      / (atom_agentx_pd_send_workers() * coalesce(max(iif(metric = 'pd_pools', v, NULL)), 1)) AS u
+  FROM mp WHERE metric IN ('stage_compute', 'pd_queue_l', 'pd_write_l', 'pd_busy_l', 'pd_sends', 'pd_pools') GROUP BY part
 ),
 dn AS (
   SELECT part, max(iif(metric = 'd_retained', v, NULL)) / max(iif(metric = 'd_evicted', v, NULL)) AS ret
@@ -356,7 +370,7 @@ dn AS (
 ),
 req AS (
   SELECT count(*) AS n, avg(a.dur) / 1e9 AS lat, avg(a.ttft_ms) / 1000.0 AS ttft
-  FROM atom_request a, w WHERE a.ts + a.dur >= w.wts AND a.ts + a.dur < w.wte
+  FROM atom_request_ok a, w WHERE a.ts + a.dur >= w.wts AND a.ts + a.dur < w.wte
 ),
 g AS (SELECT part, v FROM mp WHERE metric = 'gate'),
 mv(k, v) AS (SELECT metric, v FROM m)
@@ -365,7 +379,8 @@ SELECT w.ws AS window_s,
   req.n AS requests, req.n / w.ws AS finished_per_s, (SELECT v FROM mv WHERE k = 'inflight') AS inflight,
   req.n / w.ws * req.lat AS inflight_little, req.lat AS latency_mean_s, req.ttft AS ttft_mean_s,
   (SELECT v FROM mv WHERE k = 'd_cached') / (SELECT v FROM mv WHERE k = 'd_prompt') AS d_hit,
-  (SELECT v FROM mv WHERE k = 'd_rx') * w.ws / req.n AS pd_gb_per_req,
+  iif(EXISTS (SELECT 1 FROM process WHERE name GLOB 'P-* · *'), (SELECT v FROM mv WHERE k = 'd_rx') * w.ws / req.n, NULL)
+    AS pd_gb_per_req,
   ((SELECT v FROM mv WHERE k = 'd_prompt') - (SELECT v FROM mv WHERE k = 'd_cached')) / (SELECT v FROM mv WHERE k = 'd_finished') / 1000.0 AS pd_new_ktok_per_req,
   (SELECT v FROM mv WHERE k = 'd_tx') AS d_tx_gbs, (SELECT v FROM mv WHERE k = 'd_rx') AS d_rx_gbs, (SELECT v FROM mv WHERE k = 'p_tx') AS p_tx_gbs,
   (SELECT u FROM st WHERE stage = 0) AS pd0_util, (SELECT q FROM st WHERE stage = 0) AS pd0_queue_ms,
@@ -530,13 +545,15 @@ FROM atom_agentx_decode_bands WHERE gap_ms IS NOT NULL GROUP BY node ORDER BY ga
 --   in-flight >= 0.85 x the concurrency (lanes pile up in service instead of
 --     thinking; a closed-loop client cannot keep raising in-flight past its
 --     lanes, so this is the 'keeps rising' leg);
---   decode prefix hit < 0.3 (healthy AgentX decodes hold 0.6-0.8);
+--   decode prefix hit < 0.3 (the decode no longer holds the sessions' prefixes);
 --   the worst stage's pd-send queue >= max(1 s, 5 x stage 0's write) (the
 --     pool queues instead of writing).
 -- The collapse starts at the first minute that opens a run of >= 3
--- consecutive wrong-way minutes. A transient (AgentX's synchronized turn burst
--- ~300 s into the window fires all three for a minute; a C480 run recovers
--- within ~100 s) does not.
+-- consecutive wrong-way minutes. A transient (a synchronized turn burst fires
+-- all three for a minute and recovers within ~100 s) does not. A leg whose input
+-- is absent is NULL, never 'not fired': a minute is wrong way only from three
+-- measured legs, and the verdict (atom_agentx_collapse_status) is 'no collapse'
+-- only when every leg was measured, else 'not judged' naming the missing legs.
 CREATE PERFETTO TABLE atom_agentx_rule(
   inflight_of_conc DOUBLE, hit_floor DOUBLE, queue_ms DOUBLE, queue_x_write DOUBLE, run_min LONG, conc DOUBLE
 ) AS
@@ -550,14 +567,15 @@ CREATE PERFETTO TABLE atom_agentx_collapse_minute(
 ) AS
 WITH f AS (
   SELECT m.bin, m.inflight, m.d_hit, m.pd_queue_ms_max, m.pd0_write_ms,
-    coalesce(m.inflight >= r.inflight_of_conc * r.conc, 0) AS iu,
-    coalesce(m.d_hit < r.hit_floor, 0) AS hd,
-    coalesce(m.pd_queue_ms_max >= max(r.queue_ms, r.queue_x_write * m.pd0_write_ms), 0) AS qu
+    m.inflight >= r.inflight_of_conc * r.conc AS iu,
+    m.d_hit < r.hit_floor AS hd,
+    m.pd_queue_ms_max >= max(r.queue_ms, r.queue_x_write * coalesce(m.pd0_write_ms, 0)) AS qu
   FROM atom_agentx_minute m, atom_agentx_rule r
 ),
-g AS (SELECT f.*, iu AND hd AND qu AS ww, sum(NOT (iu AND hd AND qu)) OVER (ORDER BY bin) AS grp FROM f)
+-- ww: 1 = three measured legs hold, 0 = a measured leg does not, NULL = not judged (a leg absent)
+g AS (SELECT f.*, iu AND hd AND qu AS ww, sum(NOT coalesce(iu AND hd AND qu, 0)) OVER (ORDER BY bin) AS grp FROM f)
 SELECT bin, inflight, d_hit, pd_queue_ms_max, pd0_write_ms, iu AS inflight_up, hd AS hit_down, qu AS queue_up, ww AS wrong_way,
-  iif(ww, count(*) OVER (PARTITION BY grp, ww), 0) AS run_len
+  iif(coalesce(ww, 0), count(*) OVER (PARTITION BY grp, coalesce(ww, 0)), 0) AS run_len
 FROM g ORDER BY bin;
 
 -- The verdict: the first minute that opens a wrong-way run of >= run_min
@@ -575,6 +593,46 @@ WHERE c.wrong_way AND c.run_len >= r.run_min
   AND NOT EXISTS (SELECT 1 FROM atom_agentx_collapse_minute p WHERE p.bin = c.bin - 1 AND p.wrong_way)
 ORDER BY c.bin LIMIT 1;
 
+-- Per leg: the minutes it was measured in and, when never, its own input's coverage status (records; the decode
+-- servers' scrapes, never another target's; pd-send-phase, ROCm/ATOM#4369 (open)), else what it lacks.
+CREATE PERFETTO TABLE atom_agentx_collapse_legs(leg STRING, minutes LONG, measured LONG, status STRING) AS
+WITH n AS (SELECT count(*) AS n FROM atom_agentx_collapse_minute),
+dec(name) AS (
+  SELECT EXTRACT_ARG(arg_set_id, 'debug.name') FROM slice
+  WHERE name = 'atom.launch' AND EXTRACT_ARG(arg_set_id, 'debug.kind') = 'server'
+    AND EXTRACT_ARG(arg_set_id, 'debug.role') IN ('decode', 'standalone')
+),
+cov AS (
+  SELECT c.family, c.scope, c.status FROM atom_coverage c
+  WHERE NOT c.measured AND (c.family != 'scrape' OR c.scope IN (SELECT name FROM dec)
+                            OR (NOT EXISTS (SELECT 1 FROM dec) AND c.scope GLOB 'decode[0-9]*'))
+),
+l(leg, k, fam, fallback) AS (
+  SELECT 'in-flight', count(inflight_up), 'records', 'no client request slices (AIPerf records)'
+    FROM atom_agentx_collapse_minute
+  UNION ALL SELECT 'decode prefix hit', count(hit_down), 'scrape',
+    'no decode prompt / prefix-cached token series (atom:prompt_tokens_total, atom:prefix_cache_cached_tokens_total)'
+    FROM atom_agentx_collapse_minute
+  UNION ALL SELECT 'pd-send queue', count(queue_up), 'pd-send-phase',
+    'queue leg needs atom:pd_send_phase_seconds (M-PR: ROCm/ATOM#4369 (open))' FROM atom_agentx_collapse_minute
+)
+SELECT l.leg, n.n AS minutes, l.k AS measured,
+  iif(l.k > 0, 'present', l.leg || ' leg ' || coalesce((SELECT c.status FROM cov c WHERE c.family = l.fam
+                                                        ORDER BY c.scope LIMIT 1),
+                                                       'not measured: ' || l.fallback)) AS status
+FROM l, n;
+
+-- The detector's state: 'collapse' (from measured legs only), 'no collapse' (every leg measured; minutes a leg
+-- missed are counted), or 'not judged' (a leg never measured); why says which.
+CREATE PERFETTO TABLE atom_agentx_collapse_status(state STRING, why STRING, minutes LONG, minutes_not_judged LONG) AS
+SELECT CASE WHEN EXISTS (SELECT 1 FROM atom_agentx_collapse) THEN 'collapse'
+            WHEN EXISTS (SELECT 1 FROM atom_agentx_collapse_legs WHERE measured = 0) THEN 'not judged'
+            ELSE 'no collapse' END AS state,
+  (SELECT group_concat(status, '; ') FROM atom_agentx_collapse_legs WHERE measured = 0) AS why,
+  (SELECT count(*) FROM atom_agentx_collapse_minute) AS minutes,
+  (SELECT count(*) FROM atom_agentx_collapse_minute WHERE wrong_way IS NULL) AS minutes_not_judged
+WHERE (SELECT count(*) FROM atom_agentx_collapse_minute) > 0;
+
 -- The chain: which signal moved first. Anchor = the collapse start, else the
 -- first minute where >= 2 of the 3 legs hold (a transient). From one minute
 -- before the anchor to three after, per signal the first 10 s bin from which it
@@ -586,7 +644,8 @@ CREATE PERFETTO TABLE atom_agentx_chain(
 ) AS
 WITH a AS (
   SELECT coalesce((SELECT start_minute FROM atom_agentx_collapse),
-                  (SELECT min(bin) FROM atom_agentx_collapse_minute WHERE inflight_up + hit_down + queue_up >= 2)) AS m,
+                  (SELECT min(bin) FROM atom_agentx_collapse_minute
+                   WHERE coalesce(inflight_up, 0) + coalesce(hit_down, 0) + coalesce(queue_up, 0) >= 2)) AS m,
     iif(EXISTS (SELECT 1 FROM atom_agentx_collapse), 'collapse', 'transient') AS kind
 ),
 r AS (SELECT * FROM atom_agentx_rule),
@@ -594,20 +653,20 @@ sess AS (SELECT decode_gap_p50_s AS g50 FROM atom_agentx_session),
 mean AS (SELECT finished_per_s AS x FROM atom_agentx_summary),
 t AS (SELECT x.* FROM atom_agentx_10s x, a WHERE a.m IS NOT NULL AND x.bin BETWEEN (a.m - 1) * 6 AND (a.m + 3) * 6 + 5),
 s AS (
-  SELECT 'client turn burst' AS signal, 1 AS once, bin, started_per_s AS v, coalesce(started_per_s >= 3 * mean.x, 0) AS bad,
+  SELECT 'client turn burst' AS signal, 1 AS once, bin, started_per_s AS v, (started_per_s >= 3 * mean.x) AS bad,
     'requests started per s >= 3 x the window''s finished per s' AS rule FROM t, mean
-  UNION ALL SELECT 'in-flight', 0, bin, inflight, coalesce(inflight >= r.inflight_of_conc * r.conc, 0), printf('>= %.2f x C%.0f', r.inflight_of_conc, r.conc) FROM t, r
-  UNION ALL SELECT 'TTFT p50 s', 0, bin, ttft_p50_s, coalesce(ttft_p50_s >= 10, 0), '>= 10 s' FROM t
-  UNION ALL SELECT 'producer waiting', 0, bin, p_waiting, coalesce(p_waiting >= 100, 0), '>= 100 requests' FROM t
-  UNION ALL SELECT 'decode prefix hit', 0, bin, d_hit, coalesce(d_hit < r.hit_floor, 0), printf('< %.1f', r.hit_floor) FROM t, r
-  UNION ALL SELECT 'decode LRU retention s', 0, bin, d_retention_s, coalesce(d_retention_s < sess.g50, 0),
+  UNION ALL SELECT 'in-flight', 0, bin, inflight, (inflight >= r.inflight_of_conc * r.conc), printf('>= %.2f x C%.0f', r.inflight_of_conc, r.conc) FROM t, r
+  UNION ALL SELECT 'TTFT p50 s', 0, bin, ttft_p50_s, (ttft_p50_s >= 10), '>= 10 s' FROM t
+  UNION ALL SELECT 'producer waiting', 0, bin, p_waiting, (p_waiting >= 100), '>= 100 requests' FROM t
+  UNION ALL SELECT 'decode prefix hit', 0, bin, d_hit, (d_hit < r.hit_floor), printf('< %.1f', r.hit_floor) FROM t, r
+  UNION ALL SELECT 'decode LRU retention s', 0, bin, d_retention_s, (d_retention_s < sess.g50),
     printf('< the window''s decode-gap p50 %.1f s', sess.g50) FROM t, sess
   UNION ALL SELECT 'pd-send queue ms (worst stage)', 0, bin, pd_queue_ms_max,
-    coalesce(pd_queue_ms_max >= max(r.queue_ms, r.queue_x_write * pd0_write_ms), 0), printf('>= max(%.0f ms, %.0f x write)', r.queue_ms, r.queue_x_write) FROM t, r
-  UNION ALL SELECT 'pd-send stage 0 utilization', 0, bin, pd0_util, coalesce(pd0_util >= 0.9, 0), '>= 0.9 of its workers' FROM t
-  UNION ALL SELECT 'producer KV held by finished', 0, bin, p_kv_held_share, coalesce(p_kv_held_share >= 0.3, 0), '>= 0.3 of the blocks' FROM t
-  UNION ALL SELECT 'kv_blocks gate closed', 0, bin, gate_kv_blocks, coalesce(gate_kv_blocks >= 0.2, 0), '>= 0.2 of the bin' FROM t
-  UNION ALL SELECT 'decode waiting for KV', 0, bin, d_waiting_kv, coalesce(d_waiting_kv >= 20, 0), '>= 20 requests (summed)' FROM t
+    (pd_queue_ms_max >= max(r.queue_ms, r.queue_x_write * pd0_write_ms)), printf('>= max(%.0f ms, %.0f x write)', r.queue_ms, r.queue_x_write) FROM t, r
+  UNION ALL SELECT 'pd-send stage 0 utilization', 0, bin, pd0_util, (pd0_util >= 0.9), '>= 0.9 of its workers' FROM t
+  UNION ALL SELECT 'producer KV held by finished', 0, bin, p_kv_held_share, (p_kv_held_share >= 0.3), '>= 0.3 of the blocks' FROM t
+  UNION ALL SELECT 'kv_blocks gate closed', 0, bin, gate_kv_blocks, (gate_kv_blocks >= 0.2), '>= 0.2 of the bin' FROM t
+  UNION ALL SELECT 'decode waiting for KV', 0, bin, d_waiting_kv, (d_waiting_kv >= 20), '>= 20 requests (summed)' FROM t
 ),
 h AS (
   SELECT s.*, sum(bad) OVER (PARTITION BY signal ORDER BY bin ROWS BETWEEN CURRENT ROW AND 5 FOLLOWING) AS bad6,
@@ -620,3 +679,21 @@ first AS (
 )
 SELECT a.kind AS anchor, a.m AS anchor_minute, signal, bin * 10.0 AS first_s, bin * 10.0 - a.m * 60.0 AS offset_s, v AS at_first, rule
 FROM first, a WHERE rn = 1 ORDER BY bin, signal;
+
+-- The chain's signals that no 10 s bin of the window measured (their input absent): 'not measured', never 'not
+-- fired' (the gate signal needs atom:prefill_admission_gate_seconds_total, ROCm/ATOM#4369).
+CREATE PERFETTO TABLE atom_agentx_chain_unmeasured(signal STRING) AS
+WITH x AS (
+  SELECT count(started_per_s) AS burst, count(inflight) AS inflight, count(ttft_p50_s) AS ttft, count(p_waiting) AS waiting,
+    count(d_hit) AS hit, count(d_retention_s) AS ret, count(pd_queue_ms_max) AS queue, count(pd0_util) AS util,
+    count(p_kv_held_share) AS held, count(gate_kv_blocks) AS gate, count(d_waiting_kv) AS wkv
+  FROM atom_agentx_10s
+)
+SELECT signal FROM (
+  SELECT 'client turn burst' AS signal, burst AS n FROM x UNION ALL SELECT 'in-flight', inflight FROM x
+  UNION ALL SELECT 'TTFT p50 s', ttft FROM x UNION ALL SELECT 'producer waiting', waiting FROM x
+  UNION ALL SELECT 'decode prefix hit', hit FROM x UNION ALL SELECT 'decode LRU retention s', ret FROM x
+  UNION ALL SELECT 'pd-send queue ms (worst stage)', queue FROM x UNION ALL SELECT 'pd-send stage 0 utilization', util FROM x
+  UNION ALL SELECT 'producer KV held by finished', held FROM x UNION ALL SELECT 'kv_blocks gate closed', gate FROM x
+  UNION ALL SELECT 'decode waiting for KV', wkv FROM x
+) WHERE n = 0;

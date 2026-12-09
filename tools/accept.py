@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Check a profiling run directory: `accept.py <layer> <run_dir>`, or an
-overview directory: `accept.py overview <dir>`.
+"""Check a profiling run directory: `accept.py <layer> <run_dir>` (`l1`,
+`l2`, `l3` or `sysprof`), or an overview directory: `accept.py overview <dir>`.
 
 Reads `<run_dir>/findings.md` with `read_findings`, which checks the
 layer's required keys and types, then checks the artifacts the block names
@@ -28,7 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "shared"), str(ROOT / "skills" / "overview")]
 from atomprof import findings_block, read_findings, redact_env  # noqa: E402
-from overview import STRINGS, same_analysis  # noqa: E402
+from overview import LAYERS, STRINGS, same_analysis  # noqa: E402
 
 # Rank directory names `ModelRunner.__init__` builds from TP, DP and PP.
 RANK_DIR = re.compile(r"(pp\d+_)?(rank_\d+|dp\d+_tp\d+)")
@@ -198,7 +198,44 @@ def check_l3(run, b):
         run.fail(f"run.consistency: null; the {venue} venue needs the consistency result")
 
 
-CHECKS = {"l1": check_l1, "l2": check_l2, "l3": check_l3}
+def check_sysprof(run, b):
+    """A sysprof run dir: run.json, each point's record and artifacts, statuses
+    naming their cause, clocks, and the intrusions its mode must record."""
+    try:
+        manifest = json.loads((run.dir / "run.json").read_text())
+    except (OSError, ValueError) as e:
+        run.fail(f"run.json: not read: {e}")
+        manifest = None
+    if isinstance(manifest, dict):
+        for key in ("run", "mode"):
+            if manifest.get(key) != b[key]:
+                run.fail(f"run.json: {key} {manifest.get(key)!r}, the block says {b[key]!r}")
+    for i, p in enumerate(b["points"]):
+        run.file(f"points/{p['point']}/sysprof-point.json", f"points[{i}].point")
+        if p["analysis"] == "ok":
+            for key in ("card", "verdict"):
+                run.file(p[key], f"points[{i}].{key}")
+            run.file(f"artifacts/{p['point']}/run.pftrace.gz", f"points[{i}].analysis")
+        elif not p["analysis"].startswith(("not run: ", "failed: ")):
+            run.fail(f"points[{i}].analysis: {p['analysis']!r} names no cause "
+                     "('not run: ...' or 'failed: ...')")
+    for i, c in enumerate(b["clock_offsets"]):
+        if not c["method"]:
+            run.fail(f"clock_offsets[{i}].method: empty")
+        elif c["offset_us"] is None and not c["method"].startswith("not measured"):
+            run.fail(f"clock_offsets[{i}]: offset null, method {c['method']!r} is not "
+                     "'not measured: ...'")
+    kinds = {x["kind"] for x in b["intrusions"]}
+    if b["mode"] == "observe" and kinds & {"launch", "load"}:
+        run.fail(f"intrusions: {', '.join(sorted(kinds & {'launch', 'load'}))} in an observe "
+                 "run, which starts observers only")
+    if b["mode"] != "observe" and b["points"] and "load" not in kinds:
+        run.fail(f"intrusions: no load entry: the {b['mode']} run has points, so AIPerf ran")
+    if b["mode"] == "launch" and b["points"] and "launch" not in kinds:
+        run.fail("intrusions: no launch entry: the launch run has points, so it started servers")
+
+
+CHECKS = {"l1": check_l1, "l2": check_l2, "l3": check_l3, "sysprof": check_sysprof}
 
 
 def check(layer, run_dir) -> list:
@@ -313,7 +350,7 @@ def check_overview(out) -> list:
     layers = {}
     for rel in rels or []:
         try:
-            layers[rel] = findings_block(out / rel)["layer"]
+            layers[rel] = findings_block(out / rel, LAYERS)["layer"]
         except OSError as e:
             fails.append(f"inputs.json: run {rel}: {e.strerror}")
         except ValueError as e:

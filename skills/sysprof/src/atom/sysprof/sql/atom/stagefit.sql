@@ -5,8 +5,8 @@
 -- atom.stagefit: the producer's per PP stage GPU time against the load each
 -- step carried, so a run's per-token cost compares across runs and nodes
 -- (stagefit.py fits t_step = a + b*tok + c*ctx on reference runs and takes
--- each run's measured / predicted ratio). Intervals are the campaign's 30 s
--- (stage_intervals.py): from the window's first scrape, each ends at the first
+-- each run's measured / predicted ratio). Intervals are 30 s:
+-- from the window's first scrape, each ends at the first
 -- scrape >= 30 s after its start; the trailing part is dropped. Per interval:
 -- tok/step = new tokens / passes (head), ctx/step = context tokens / passes
 -- (the 'prefill context tok/s' track; NULL in traces imported without it),

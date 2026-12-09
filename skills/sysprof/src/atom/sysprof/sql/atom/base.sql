@@ -3,7 +3,8 @@
 -- Copyright (c) 2026 ATOM Project Contributors
 --
 -- atom.base: names and windows every other module builds on.
--- Process names are "<node> · <role>" (node = "P-g07", "D0-g24", ...).
+-- Process names are "<node> · <role>" (node = "<role tag>-<host>": "P-<host>", "D0-<host>", ...). A server's own
+-- processes (its decode engine metrics) on a node that runs several servers are "<node>/<server> · <role>".
 
 -- The profiling window: the one slice named 'profiling window'.
 CREATE PERFETTO TABLE atom_window(ts LONG, dur LONG, ts_end LONG) AS
@@ -52,3 +53,14 @@ SELECT EXTRACT_ARG(arg_set_id, 'debug.process') AS process,
   EXTRACT_ARG(arg_set_id, 'debug.problem') AS problem,
   EXTRACT_ARG(arg_set_id, 'debug.path') AS path
 FROM slice WHERE name = 'sysprof.export problem';
+
+-- What the trace measured and what it could not (the importer's 'atom.coverage' instants, coverage.py): one row
+-- per input family and scope, its exact status text ('present' or the vocabulary's 'not measured: ...' /
+-- 'not applicable: ...') and key (M-PR, M-SCR, ...; '' when present). A trace without them has no rows.
+CREATE PERFETTO TABLE atom_coverage(family STRING, scope STRING, status STRING, key STRING, measured LONG) AS
+SELECT EXTRACT_ARG(arg_set_id, 'debug.family') AS family,
+  coalesce(EXTRACT_ARG(arg_set_id, 'debug.scope'), '') AS scope,
+  EXTRACT_ARG(arg_set_id, 'debug.status') AS status,
+  coalesce(EXTRACT_ARG(arg_set_id, 'debug.key'), '') AS key,
+  coalesce(EXTRACT_ARG(arg_set_id, 'debug.measured'), 0) AS measured
+FROM slice WHERE name = 'atom.coverage';

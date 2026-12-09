@@ -2,7 +2,7 @@
 -- Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 -- Copyright (c) 2026 ATOM Project Contributors
 --
--- atom.gpu: GPU clocks, power and temperature (the kit's gpuclk sampler, 1 Hz):
+-- atom.gpu: GPU clocks, power and temperature (the node sampler's gpuclk, 1 Hz):
 -- is a slower stage or run its node's clock, or the kernel path? Tracks: on
 -- '<node> · node (<host>)' 'gpu<i> <metric> (<pci>)', and on
 -- '<node> · PP stage <k> GPU (<pci>)' (the GPU the stage's runner holds)
@@ -11,8 +11,8 @@
 -- deep-sleep clocks (~95 MHz on MI355X), so a less busy GPU has a lower mean
 -- sclk without any down-clock: sclk_active is the mean over the seconds at
 -- >= max(half the GPU's p90 sclk, 500 MHz) (running; NULL when it never
--- ran), active_share their share of the window. A trace from a kit without
--- the sampler has only the busy tracks: no sclk (the card says clocks were
+-- ran), active_share their share of the window. A trace from a host without
+-- the gpuclk sampler has only the busy tracks: no sclk (the card says clocks were
 -- not recorded).
 
 INCLUDE PERFETTO MODULE atom.base;
@@ -69,7 +69,7 @@ SELECT track_id, sum(value * dur) / sum(dur) AS active_mean,
 FROM c GROUP BY track_id;
 
 -- One row per GPU of a process (node or stage). cap_share: the share of the
--- window its power was within 3% of its cap (>= 0.97 x the mean cap).
+-- window its power was within 3% of its cap (>= 0.97 x the mean cap); NULL without a cap reading.
 CREATE PERFETTO TABLE _atom_gpu(
   process STRING, node STRING, stage LONG, gpu STRING, sclk_mean DOUBLE, sclk_p10 DOUBLE, sclk_active DOUBLE,
   sclk_active_p10 DOUBLE, active_share DOUBLE, power_mean DOUBLE, power_cap DOUBLE, cap_share DOUBLE,
@@ -93,12 +93,12 @@ WITH g AS (
 )
 SELECT process, node, stage, gpu, sclk_mean, sclk_p10, sclk_active, sclk_active_p10, active_share,
   power_mean, power_cap,
-  (SELECT sum(iif(i.value >= 0.97 * g.power_cap, i.dur, 0)) * 1.0 / sum(i.dur)
-   FROM _atom_gpu_iv i WHERE i.track_id = g.power_track) AS cap_share,
+  iif(g.power_cap IS NULL, NULL, (SELECT sum(iif(i.value >= 0.97 * g.power_cap, i.dur, 0)) * 1.0 / sum(i.dur)
+   FROM _atom_gpu_iv i WHERE i.track_id = g.power_track)) AS cap_share,
   junction_mean, busy_mean, covered_s
 FROM g;
 
--- Per node GPU (every node, decode included). Rows with only busy_mean: a kit without the gpuclk sampler.
+-- Per node GPU (every node, decode included). Rows with only busy_mean: a host without the gpuclk sampler.
 CREATE PERFETTO TABLE atom_node_gpu(
   node STRING, gpu STRING, sclk_mean DOUBLE, sclk_p10 DOUBLE, sclk_active DOUBLE, sclk_active_p10 DOUBLE,
   active_share DOUBLE, power_mean DOUBLE, power_cap DOUBLE, cap_share DOUBLE, junction_mean DOUBLE, busy_mean DOUBLE,

@@ -66,7 +66,7 @@ class StackSampleStream:
         p = pb.TracePacket()
         p.trusted_packet_sequence_id = self._seq
         p.sequence_flags = pb.TracePacket.SEQ_NEEDS_INCREMENTAL_STATE
-        p.timestamp = ts
+        p.timestamp = ts + getattr(self._w, "shift_ns", 0)
         idata = p.interned_data
         s = p.stack_sample
 

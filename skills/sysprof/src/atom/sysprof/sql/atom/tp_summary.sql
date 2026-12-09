@@ -47,7 +47,7 @@ UNION ALL SELECT 'chain', '', NULL, 8, 'first decode', first_decode_ms FROM ok
 UNION ALL SELECT 'chain', '', NULL, 9, 'e2e', e2e_ms FROM ok
 UNION ALL SELECT 'chain', '', NULL, 10, 'decode queue', d_queue_ms FROM ok
 UNION ALL
-SELECT 'client', '', NULL, 1, 'ttft', r.ttft_ms FROM atom_request r, atom_window w
+SELECT 'client', '', NULL, 1, 'ttft', r.ttft_ms FROM atom_request_ok r, atom_window w
 WHERE r.ttft_ms > 0 AND r.ts >= w.ts AND r.ts + CAST(r.ttft_ms * 1e6 AS INT) < w.ts_end
   AND EXISTS (SELECT 1 FROM ok)
 UNION ALL SELECT 'pd_send', node, stage, 1, 'queue', queue_ms FROM sx
@@ -115,8 +115,9 @@ SELECT node, sum(requests) AS requests, sum(hit_ktok) / nullif(sum(prompt_ktok),
   sum(missed) AS missed, 1.0 * sum(missed) / sum(requests) AS missed_share
 FROM atom_route_miss GROUP BY node ORDER BY node;
 
--- Per pd-send stage, sends in the window: exact queue (pd.submit -> pd.exec); write (exec -> done minus the
--- ready wait) and ready wait of the ok ones; paired = queue and write known; failed = pd.done ok = 0.
+-- Per pd-send stage, sends in the window (a send: one consumer TP rank's write request, atom_pd_send_exact): exact
+-- queue (pd.submit -> pd.exec); write (exec -> done minus the ready wait) and ready wait of the ok ones; paired =
+-- queue and write known; failed = pd.done ok = 0.
 CREATE PERFETTO TABLE atom_tp_pd_send_stage(
   node STRING, stage LONG, sends LONG, paired LONG, failed LONG, blocks_mean DOUBLE, queue_p50_ms DOUBLE,
   queue_p90_ms DOUBLE, queue_mean_ms DOUBLE, write_p50_ms DOUBLE, write_p90_ms DOUBLE, write_mean_ms DOUBLE,

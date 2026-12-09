@@ -34,6 +34,7 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "shared"))
+from aiperf_log import phase_done  # noqa: E402
 from atomprof import atom_root  # noqa: E402
 
 COUNTER_PID = 2
@@ -42,8 +43,6 @@ L2_WINDOW_S = 4
 # Mooncake consumer lines for a failed KV receive, logged once per TP rank.
 KV_FAILED = re.compile(r"\[CONSUMER\] (?:req (\S+) failed;"
                        r"|Producer reported transfer failure for req (\S+))")
-# AIPerf's end-of-phase notice; counts carry thousands separators.
-PHASE_DONE = re.compile(r"Phase (\S+) complete \| completed=[\d,]+, cancelled=([\d,]+)")
 
 
 @functools.cache
@@ -206,7 +205,7 @@ def failures(records, pd, decode_logs=(), aiperf_log=None, phase="profiling"):
     cancelled = None
     if aiperf_log:
         text = Path(aiperf_log).read_text(errors="replace")
-        done = [int(c.replace(",", "")) for p, c in PHASE_DONE.findall(text) if phase in (None, p)]
+        done = [d["cancelled"] for d in phase_done(text, phase)]
         if not done:
             raise ValueError(f"{aiperf_log}: no `Phase {phase or '<phase>'} complete` line; "
                              f"the AIPerf run did not finish that phase")

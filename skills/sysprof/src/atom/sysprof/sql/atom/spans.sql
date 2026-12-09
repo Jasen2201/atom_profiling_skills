@@ -74,3 +74,23 @@ SELECT upid, process, node, role, stage, utid, thread,
   sum(dur) * 1.0 / (SELECT dur FROM atom_window) AS in_spans_share,
   1 - sum(dur) * 1.0 / (SELECT dur FROM atom_window) AS untracked_share
 FROM atom_span WHERE depth = 0 GROUP BY utid;
+
+-- Per process: the hook's catalog targets it could not arm (the exporter's 'sysprof.span targets'
+-- instant from each drain header). absent = not found in a module the process imported: the catalog
+-- does not match this ATOM build (that time stays in the parent span's self time); optional = the
+-- same for a target flagged "opt"; unused = in a module the process never imported (a path this
+-- deployment does not run); unclassified = an older hook's entry; refused = found, not armable.
+CREATE PERFETTO TABLE atom_span_targets(
+  process STRING, role STRING, targets LONG, absent LONG, absent_names STRING, optional LONG,
+  optional_names STRING, unused LONG, unused_names STRING, unclassified LONG, unclassified_names STRING,
+  refused LONG, refused_names STRING
+) AS
+SELECT EXTRACT_ARG(arg_set_id, 'debug.process') AS process, EXTRACT_ARG(arg_set_id, 'debug.role') AS role,
+  EXTRACT_ARG(arg_set_id, 'debug.targets') AS targets,
+  EXTRACT_ARG(arg_set_id, 'debug.absent') AS absent, EXTRACT_ARG(arg_set_id, 'debug.absent_names') AS absent_names,
+  EXTRACT_ARG(arg_set_id, 'debug.optional') AS optional, EXTRACT_ARG(arg_set_id, 'debug.optional_names') AS optional_names,
+  EXTRACT_ARG(arg_set_id, 'debug.unused') AS unused, EXTRACT_ARG(arg_set_id, 'debug.unused_names') AS unused_names,
+  EXTRACT_ARG(arg_set_id, 'debug.unclassified') AS unclassified,
+  EXTRACT_ARG(arg_set_id, 'debug.unclassified_names') AS unclassified_names,
+  EXTRACT_ARG(arg_set_id, 'debug.refused') AS refused, EXTRACT_ARG(arg_set_id, 'debug.refused_names') AS refused_names
+FROM slice WHERE name = 'sysprof.span targets';

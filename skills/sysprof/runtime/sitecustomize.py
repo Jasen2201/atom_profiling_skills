@@ -5,10 +5,9 @@
 
 With ATOM_SYSPROF_SPANS=1 it installs the attach hook (atom_sysprof_spans.py and
 atom_sysprof_catalog.py, next to this file) in every Python process of the server, then
-runs the next sitecustomize on sys.path after this dir that has not run: node/pyhook's,
-which chains the image's own. node/pyhook skips only its own dir, so its chain can come
-back here; this run then goes on to the image's. Each of the three runs once, in either
-PYTHONPATH order.
+runs the next sitecustomize on sys.path after this dir that has not run: a site's own hook
+dir, which may chain the image's own. A hook that skips only its own dir can chain back
+here; this run then goes on to the image's. Each runs once, in either PYTHONPATH order.
 """
 
 import importlib.machinery
@@ -17,6 +16,11 @@ import os
 import sys
 
 _here = os.path.dirname(os.path.abspath(__file__))
+_argv = getattr(sys, "orig_argv", [])
+if not (_argv[_argv.index("-m") + 1] if "-m" in _argv[:-1] else "").startswith("atom.sysprof"):
+    # a server, not $SP itself: the skill's <skill-dir>/src on PYTHONPATH would hide ATOM's own 'atom' package
+    sys.path[:] = [p for p in sys.path
+                   if not os.path.isfile(os.path.join(p or os.curdir, "atom", "sysprof", "__main__.py"))]
 _ran = sys.__dict__.setdefault("_atom_sysprof_gate_ran", set())  # dirs whose sitecustomize ran
 if _here not in _ran and os.environ.get("ATOM_SYSPROF_SPANS") == "1":
     try:

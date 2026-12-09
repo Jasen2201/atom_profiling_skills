@@ -5,7 +5,7 @@
 -- atom.metrics: one long-format table per trace (atom_metrics) for run-vs-run
 -- comparison (python -m atom.sysprof compare A B). One row per (metric, scope):
 -- scope is stable across runs (stage k, the node's role tag P / D0 / D1, a
--- process label, a gate), host is the node's host (g01) apart from it, so a
+-- process label, a gate), host is the node's host (<host>) apart from it, so a
 -- node swap shows as a host change and not as a new row. value is a window
 -- mean (or a ratio of window means); kind is share (fraction of wall),
 -- rate (1/s), time, level (a mean count), clock, cores, count or flag
@@ -14,7 +14,10 @@
 -- (metric = the track name, kind / unit / better from atom_metric_rule), so a
 -- track a newer importer adds appears without editing this file; tracks on a
 -- process role no section reads land in 'other counters'. Every row names its
--- source view. Rows whose value is NULL are dropped.
+-- source view. Rows whose value is NULL are dropped. The engine rows compare
+-- reads beside these (atom_metrics_engine) keep a NULL value with the series
+-- that is absent, so a build that gains a metric reads 'not comparable', not a
+-- change.
 
 INCLUDE PERFETTO MODULE atom.cpu;
 INCLUDE PERFETTO MODULE atom.pp;
@@ -30,13 +33,18 @@ INCLUDE PERFETTO MODULE atom.health;
 INCLUDE PERFETTO MODULE atom.stagefit;
 INCLUDE PERFETTO MODULE atom.decode_bins;
 
--- "P-g01" -> "P" (the node's role tag; '' -> 'run'), and -> "g01" (its host).
+-- "P-<host>" -> "P" (the node's role tag; '' -> 'run'), and -> "<host>" (its host); a server key of a node that runs
+-- several servers, "S0-<host>/srv1", -> "S0/srv1" and "<host>".
 CREATE PERFETTO FUNCTION atom_node_role(node STRING) RETURNS STRING AS
 SELECT CASE WHEN coalesce($node, '') = '' THEN 'run'
-            WHEN instr($node, '-') > 0 THEN substr($node, 1, instr($node, '-') - 1) ELSE $node END;
+            WHEN instr($node, '-') > 0 THEN substr($node, 1, instr($node, '-') - 1)
+              || iif(instr($node, '/') > 0, substr($node, instr($node, '/')), '')
+            ELSE $node END;
 
 CREATE PERFETTO FUNCTION atom_node_host(node STRING) RETURNS STRING AS
-SELECT CASE WHEN instr(coalesce($node, ''), '-') > 0 THEN substr($node, instr($node, '-') + 1) ELSE '' END;
+SELECT CASE WHEN instr(coalesce($node, ''), '-') = 0 THEN ''
+            WHEN instr($node, '/') > 0 THEN substr($node, instr($node, '-') + 1, instr($node, '/') - instr($node, '-') - 1)
+            ELSE substr($node, instr($node, '-') + 1) END;
 
 -- Counter track name -> kind, unit, better (first match by prio).
 CREATE PERFETTO TABLE atom_metric_rule(prio LONG, pattern STRING, kind STRING, unit STRING, better LONG) AS
@@ -76,6 +84,7 @@ SELECT column1 AS prio, column2 AS pattern, column3 AS kind, column4 AS unit, co
   (32, 'decode batch rows/s*', 'rate', 'rows/s', 1),
   (33, 'steps/s', 'rate', '1/s', 1),
   (34, 'decode steps/s', 'rate', '1/s', 1),
+  (34, 'preemptions/s', 'rate', '1/s', -1),
   (35, 'requests finished/s', 'rate', '1/s', 1),
   (36, 'requests/s', 'rate', '1/s', 1),
   (37, '*tokens/s*', 'rate', 'tok/s', 1),
@@ -96,7 +105,7 @@ SELECT coalesce((SELECT atom_node_host(node) FROM atom_process WHERE node GLOB '
 CREATE PERFETTO TABLE _atom_m_req(lat_s DOUBLE, tpot_ms DOUBLE) AS
 SELECT dur / 1e9 AS lat_s,
   iif(osl > 1 AND ttft_ms IS NOT NULL, (dur / 1e6 - ttft_ms) / (osl - 1), NULL) AS tpot_ms
-FROM atom_request;
+FROM atom_request_ok;
 
 CREATE PERFETTO FUNCTION _atom_m_lat_pct(p DOUBLE) RETURNS DOUBLE AS
 SELECT lat_s FROM _atom_m_req ORDER BY lat_s
@@ -107,18 +116,19 @@ SELECT tpot_ms FROM _atom_m_req WHERE tpot_ms IS NOT NULL ORDER BY tpot_ms
 LIMIT 1 OFFSET (SELECT max(CAST(ceil($p * count(*)) AS INT) - 1, 0) FROM _atom_m_req WHERE tpot_ms IS NOT NULL);
 
 -- Client totals: tokens over the requests' span (cached = the prompt tokens the
--- server reported as cache reads: prefix hits in HBM or the Store).
+-- server reported as cache reads: prefix hits in HBM or the Store). The cached rows are NULL
+-- when no record carries cached tokens (not measured, never a 0 share).
 CREATE PERFETTO TABLE _atom_m_client(
   requests LONG, span_s DOUBLE, req_per_s DOUBLE, isl_tok_s DOUBLE, uncached_tok_s DOUBLE, out_tok_s DOUBLE,
   cached_share DOUBLE, uncached_per_req DOUBLE
 ) AS
 SELECT count(*) AS requests, s.span_s, count(*) / s.span_s AS req_per_s,
   sum(isl) / s.span_s AS isl_tok_s,
-  sum(isl - coalesce(cached_tokens, 0)) / s.span_s AS uncached_tok_s,
+  iif(count(cached_tokens) = 0, NULL, sum(isl - coalesce(cached_tokens, 0)) / s.span_s) AS uncached_tok_s,
   sum(osl) / s.span_s AS out_tok_s,
-  sum(coalesce(cached_tokens, 0)) * 1.0 / nullif(sum(isl), 0) AS cached_share,
-  sum(isl - coalesce(cached_tokens, 0)) * 1.0 / count(*) AS uncached_per_req
-FROM atom_request, (SELECT span_s FROM atom_request_summary) s
+  iif(count(cached_tokens) = 0, NULL, sum(coalesce(cached_tokens, 0)) * 1.0 / nullif(sum(isl), 0)) AS cached_share,
+  iif(count(cached_tokens) = 0, NULL, sum(isl - coalesce(cached_tokens, 0)) * 1.0 / count(*)) AS uncached_per_req
+FROM atom_request_ok, (SELECT span_s FROM atom_request_summary) s
 WHERE (SELECT requests FROM atom_request_summary) > 0;
 
 -- Every counter-track mean with its section, scope and host; kind / unit / better from atom_metric_rule.
@@ -173,14 +183,25 @@ p AS (SELECT host FROM _atom_m_p),
 rh AS (SELECT atom_node_host(node) AS host FROM atom_process WHERE label = 'router / client health' LIMIT 1),
 rhs AS (SELECT s.*, rh.host FROM atom_router_health_summary s, rh WHERE s.phase IN ('warm-up', 'window')),
 rows AS (
--- run: the kit's result (profiling window args) and the client's requests
-SELECT 'run' AS section, 'tok/s/GPU (kit)' AS metric, 'run' AS scope, '' AS host,
+-- run: the point's result (profiling window args: AIPerf records by the InferenceX method, else AIPerf's own
+-- total_token_throughput, never compared with each other) and the client's requests
+SELECT 'run' AS section, 'tok/s/GPU (AIPerf records, InferenceX method)' AS metric, 'run' AS scope, '' AS host,
   EXTRACT_ARG(arg_set_id, 'debug.tok_s_gpu') AS value, 'tok/s' AS unit, 'rate' AS kind, 1 AS better,
   'profiling window args' AS source
 FROM slice WHERE name = 'profiling window'
-UNION ALL SELECT 'run', 'concurrency (kit)', 'run', '', EXTRACT_ARG(arg_set_id, 'debug.conc'), 'sessions', 'level', 0,
+UNION ALL SELECT 'run', 'total tok/s (AIPerf total_token_throughput; interactivity.py absent)', 'run', '',
+  EXTRACT_ARG(arg_set_id, 'debug.aiperf_total_tok_s'), 'tok/s', 'rate', 1, 'profiling window args'
+FROM slice WHERE name = 'profiling window' AND EXTRACT_ARG(arg_set_id, 'debug.tok_s_gpu') IS NULL
+UNION ALL SELECT 'run', 'concurrency', 'run', '', EXTRACT_ARG(arg_set_id, 'debug.conc'), 'sessions', 'level', 0,
   'profiling window args' FROM slice WHERE name = 'profiling window'
 UNION ALL SELECT 'run', 'requests', 'run', '', requests, 'requests', 'count', 0, 'atom_request_summary' FROM cl
+UNION ALL SELECT 'run', 'errors (client records)', 'run', '', errors, 'requests', 'count', -1, 'atom_request_summary'
+  FROM atom_request_summary WHERE requests + errors > 0
+-- the point's engine-log events in the window (a skill run's sysprof-point.json events_<name>)
+UNION ALL SELECT 'run', 'event ' || substr(a.key, length('debug.events_') + 1), 'run', '', a.int_value, 'count', 'count', -1,
+  'profiling window args'
+FROM slice s JOIN args a USING (arg_set_id)
+WHERE s.name = 'profiling window' AND a.key GLOB 'debug.events_*' AND a.int_value IS NOT NULL
 UNION ALL SELECT 'run', 'req/s (client)', 'run', '', req_per_s, '1/s', 'rate', 1, 'atom_request_summary' FROM cl
 UNION ALL SELECT 'run', 'output tok/s (client)', 'run', '', out_tok_s, 'tok/s', 'rate', 1, 'atom_request' FROM cl
 UNION ALL SELECT 'run', 'prompt tok/s (client)', 'run', '', isl_tok_s, 'tok/s', 'rate', 1, 'atom_request' FROM cl
@@ -263,7 +284,7 @@ FROM atom_pp_stage, p HAVING count(compute) > 0
 UNION ALL SELECT 'producer', 'uncached tokens / step (client tokens / stage 0 steps)', 'P', p.host,
   cl.uncached_tok_s / l.steps_per_s, 'tokens', 'level', 0, 'atom_pp_stage_loop, atom_request'
 FROM atom_pp_stage_loop l, cl, p WHERE l.stage = 0 AND l.steps_per_s > 0
--- step composition over the ok 30 s intervals (atom.stagefit, T1's inputs; dropped without context tracks)
+-- step composition over the ok 30 s intervals (atom.stagefit, the stage fit's inputs; dropped without context tracks)
 UNION ALL SELECT 'producer', 'prompt tokens / step (ok 30 s intervals)', 'P', p.host, tok_step, 'tokens', 'level', 0, 'atom_sf_stage'
 FROM atom_sf_stage, p WHERE stage = 0
 UNION ALL SELECT 'producer', 'context tokens / step (ok 30 s intervals)', 'P', p.host, ctx_step, 'tokens', 'level', 0, 'atom_sf_stage'
@@ -329,21 +350,24 @@ UNION ALL SELECT 'Store', 'evicted GiB/s (all masters)', atom_node_role(node), a
   'atom_proc_counter_mean' FROM atom_proc_counter_mean
   WHERE role = 'Store masters (metrics)' AND track GLOB 'store[0-9]* evicted GiB/s' GROUP BY node
 
--- P->D bytes: the decode nodes' NIC receive (includes Store owner traffic where decodes host Store shards)
+-- P->D bytes: the decode nodes' NIC receive, every NIC device the sampler found (includes Store owner traffic where
+-- decodes host Store shards; a host shared by several nodes keeps its NICs on the host's process: not counted)
 UNION ALL SELECT 'P->D transfer', 'P->D GB/request (decode NIC rx / client req/s)', 'run', '',
   sum(m.mean) / cl.req_per_s, 'GB', 'level', -1, 'atom_proc_counter_mean, atom_request'
 FROM atom_proc_counter_mean m, cl
-WHERE m.role GLOB 'node (*' AND m.node GLOB 'D*' AND m.track GLOB 'rdma* rx GB/s' AND cl.req_per_s > 0 HAVING count(*) > 0
+WHERE m.role GLOB 'node (*' AND m.node GLOB 'D[0-9]*-*' AND m.track GLOB '* rx GB/s' AND cl.req_per_s > 0 HAVING count(*) > 0
 UNION ALL SELECT 'P->D transfer', 'decode NIC rx GB/s (all decodes)', 'run', '', sum(mean), 'GB/s', 'rate', 0, 'atom_proc_counter_mean'
-FROM atom_proc_counter_mean WHERE role GLOB 'node (*' AND node GLOB 'D*' AND track GLOB 'rdma* rx GB/s' HAVING count(*) > 0
+FROM atom_proc_counter_mean WHERE role GLOB 'node (*' AND node GLOB 'D[0-9]*-*' AND track GLOB '* rx GB/s' HAVING count(*) > 0
 
--- node: NICs, memory, CPU
-UNION ALL SELECT 'node', 'NIC ' || iif(track GLOB '* rx *', 'rx', 'tx') || ' GB/s (all rdma)', atom_node_role(node), atom_node_host(node),
+-- node: NICs (every device), memory, CPU
+UNION ALL SELECT 'node', 'NIC ' || iif(track GLOB '* rx GB/s', 'rx', 'tx') || ' GB/s (all NICs)', atom_node_role(node), atom_node_host(node),
   sum(mean), 'GB/s', 'rate', 0, 'atom_proc_counter_mean'
-FROM atom_proc_counter_mean WHERE role GLOB 'node (*' AND track GLOB 'rdma* GB/s' GROUP BY node, iif(track GLOB '* rx *', 'rx', 'tx')
-UNION ALL SELECT 'node', 'NIC ' || iif(track GLOB '* rx *', 'rx', 'tx') || ' GB/s (busiest rdma)', atom_node_role(node), atom_node_host(node),
+FROM atom_proc_counter_mean WHERE role GLOB 'node (*' AND (track GLOB '* rx GB/s' OR track GLOB '* tx GB/s')
+GROUP BY node, iif(track GLOB '* rx GB/s', 'rx', 'tx')
+UNION ALL SELECT 'node', 'NIC ' || iif(track GLOB '* rx GB/s', 'rx', 'tx') || ' GB/s (busiest NIC)', atom_node_role(node), atom_node_host(node),
   max(mean), 'GB/s', 'rate', 0, 'atom_proc_counter_mean'
-FROM atom_proc_counter_mean WHERE role GLOB 'node (*' AND track GLOB 'rdma* GB/s' GROUP BY node, iif(track GLOB '* rx *', 'rx', 'tx')
+FROM atom_proc_counter_mean WHERE role GLOB 'node (*' AND (track GLOB '* rx GB/s' OR track GLOB '* tx GB/s')
+GROUP BY node, iif(track GLOB '* rx GB/s', 'rx', 'tx')
 UNION ALL SELECT 'node', track, atom_node_role(node), atom_node_host(node), mean, 'GiB', 'level', 0, 'atom_proc_counter_mean'
 FROM atom_proc_counter_mean WHERE role GLOB 'node (*' AND track GLOB '*MemFree GiB'
 UNION ALL SELECT 'node', 'busy cores (sampled processes)', atom_node_role(node), atom_node_host(node), cores_mean, 'cores', 'cores', 0,
@@ -373,12 +397,12 @@ UNION ALL SELECT 'GPU', 'stage junction C', printf('stage %d', stage), atom_node
 UNION ALL SELECT 'GPU', 'stage busy %', printf('stage %d', stage), atom_node_host(node), min(busy_mean), '%', 'level', 0,
   'atom_stage_gpu' FROM atom_stage_gpu GROUP BY stage HAVING count(busy_mean) > 0
 
--- GC pauses (the engine's GC metrics)
-UNION ALL SELECT 'GC (engine metrics)', 'GC pause share', atom_node_role(node) || ' · ' || role, atom_node_host(node), share, 'fraction', 'share', -1,
+-- GC pauses: the engine's GC metrics and sysprof's gc.gen<N> spans, in sections of their own (never compared)
+UNION ALL SELECT 'GC (' || source || ')', 'GC pause share', atom_node_role(node) || ' · ' || role, atom_node_host(node), share, 'fraction', 'share', -1,
   'atom_gc_pause' FROM atom_gc_pause
-UNION ALL SELECT 'GC (engine metrics)', 'GC gen0 ms/s', atom_node_role(node) || ' · ' || role, atom_node_host(node), gen0_ms_per_s, 'ms/s', 'time', -1,
+UNION ALL SELECT 'GC (' || source || ')', 'GC gen0 ms/s', atom_node_role(node) || ' · ' || role, atom_node_host(node), gen0_ms_per_s, 'ms/s', 'time', -1,
   'atom_gc_pause' FROM atom_gc_pause
-UNION ALL SELECT 'GC (engine metrics)', 'GC gen2 ms/s', atom_node_role(node) || ' · ' || role, atom_node_host(node), gen2_ms_per_s, 'ms/s', 'time', -1,
+UNION ALL SELECT 'GC (' || source || ')', 'GC gen2 ms/s', atom_node_role(node) || ' · ' || role, atom_node_host(node), gen2_ms_per_s, 'ms/s', 'time', -1,
   'atom_gc_pause' FROM atom_gc_pause
 
 -- process CPU (1 Hz /proc samples)
@@ -445,3 +469,90 @@ UNION ALL SELECT 'pd-send (spans)', step || ' ms/send', atom_node_role(n.node) |
   'atom_pd_xfer_steps' FROM atom_pd_xfer_steps JOIN atom_process n USING (upid) WHERE rn <= 12
 )
 SELECT section, metric, scope, coalesce(host, '') AS host, value, unit, kind, better, source FROM rows WHERE value IS NOT NULL;
+
+-- The engine rows compare joins beside atom_metrics: one row per metric and producer (P) / decode (D<i>, S<i>)
+-- engine process, from ATOM main's series (and ROCm/ATOM#4369's, M-PR) and the Store load log. value is
+-- NULL when the series is absent; absent names it (compare: 'not comparable: <absent> absent on A').
+CREATE PERFETTO FUNCTION _atom_me(node STRING, role STRING, track STRING) RETURNS DOUBLE AS
+SELECT mean FROM atom_proc_counter_mean WHERE node = $node AND role = $role AND track = $track;
+
+-- A 'window quantiles' instant's arg (importer: p50 / p90 / p99 of a histogram's buckets over the window).
+CREATE PERFETTO FUNCTION _atom_me_q(node STRING, role STRING, arg STRING) RETURNS DOUBLE AS
+SELECT EXTRACT_ARG(s.arg_set_id, 'debug.' || $arg)
+FROM slice s JOIN process_track t ON s.track_id = t.id JOIN process p USING (upid)
+WHERE s.name = 'window quantiles' AND p.name = $node || ' · ' || $role LIMIT 1;
+
+CREATE PERFETTO TABLE atom_metrics_engine(
+  section STRING, metric STRING, scope STRING, host STRING, value DOUBLE, unit STRING, kind STRING, better LONG,
+  source STRING, absent STRING
+) AS
+WITH sch AS (SELECT DISTINCT node FROM atom_process WHERE label = 'scheduler (engine metrics)' AND node != ''),
+dec AS (SELECT DISTINCT node FROM atom_process WHERE label = 'decode engine (engine metrics)' AND node != ''),
+st AS (SELECT max(compute) AS fmax, avg(compute) AS fmean, max(pd_queue_ms) AS qmax FROM atom_pp_stage),
+sl AS (SELECT EXTRACT_ARG(arg_set_id, 'debug.status') AS status, EXTRACT_ARG(arg_set_id, 'debug.rank_loads') AS loads,
+         EXTRACT_ARG(arg_set_id, 'debug.window_s') AS ws, EXTRACT_ARG(arg_set_id, 'debug.L_p90_ms') AS l90
+       FROM slice WHERE name = 'store load summary' LIMIT 1),
+p AS (
+  SELECT node, atom_node_role(node) AS scope, atom_node_host(node) AS host,
+    _atom_me(node, 'scheduler (engine metrics)', 'prefill computed tok/s') AS tok,
+    _atom_me(node, 'scheduler (engine metrics)', 'prefill passes/s') AS passes,
+    _atom_me(node, 'scheduler (engine metrics)', 'prompt tokens/s (incl. cached)') AS prompt,
+    _atom_me(node, 'scheduler (engine metrics)', 'prefix hit HBM tok/s') AS hbm,
+    _atom_me(node, 'scheduler (engine metrics)', 'prefix hit Store tok/s') AS store,
+    _atom_me_q(node, 'scheduler (engine metrics)', 'request_queue_p90_s') AS q90
+  FROM sch
+),
+d AS (
+  SELECT node, atom_node_role(node) AS scope, atom_node_host(node) AS host,
+    _atom_me(node, 'decode engine (engine metrics)', 'decode context tok/s (dp_rank 0)') AS ctx,
+    _atom_me(node, 'decode engine (engine metrics)', 'decode batch rows/s (dp_rank 0)') AS rows,
+    _atom_me(node, 'decode engine (engine metrics)', 'generated tok/s') AS gen,
+    _atom_me(node, 'decode engine (engine metrics)', 'mtp accepted tokens/s') AS acc,
+    _atom_me(node, 'decode engine (engine metrics)', 'mtp decode steps/s') AS mtp_steps,
+    _atom_me(node, 'decode engine (engine metrics)', 'preemptions/s') AS pre,
+    _atom_me_q(node, 'decode engine (engine metrics)', 'pd_kv_transfer_p90_s') AS x90
+  FROM dec
+),
+gc AS (SELECT node, max(share) AS share FROM atom_gc_pause WHERE source = 'engine metrics' GROUP BY node)
+SELECT 'engine' AS section, 'producer computed tok/s' AS metric, scope, host, tok AS value, 'tok/s' AS unit,
+  'rate' AS kind, 0 AS better, 'atom:prefill_batch_tokens' AS source, 'atom:prefill_batch_tokens' AS absent FROM p
+UNION ALL SELECT 'engine', 'producer prefix hit HBM (of prompt tokens)', scope, host, hbm / nullif(prompt, 0), 'fraction',
+  'share', 1, 'atom:prefix_cache_cached_tokens / atom:prompt_tokens', 'atom:prefix_cache_cached_tokens' FROM p
+UNION ALL SELECT 'engine', 'producer prefix hit Store (of prompt tokens)', scope, host, store / nullif(prompt, 0), 'fraction',
+  'share', 1, 'atom:prefix_cache_offload_tokens / atom:prompt_tokens', 'atom:prefix_cache_offload_tokens' FROM p
+UNION ALL SELECT 'engine', 'producer batch tokens (mean a pass)', scope, host, tok / nullif(passes, 0), 'tokens', 'level',
+  0, 'atom:prefill_batch_tokens', 'atom:prefill_batch_tokens' FROM p
+UNION ALL SELECT 'engine', 'producer queue p90 s', scope, host, q90, 's', 'time', -1,
+  'atom:request_queue_time_seconds buckets', 'atom:request_queue_time_seconds buckets' FROM p
+UNION ALL SELECT 'engine', 'producer GPU us/token, busiest stage (engine computed tokens)', p.scope, p.host,
+  st.fmax * 1e6 / nullif(p.tok, 0), 'us', 'time', -1, 'atom:pp_stage_seconds_total, atom:prefill_batch_tokens',
+  'atom:pp_stage_seconds_total' FROM p, st
+UNION ALL SELECT 'engine', 'producer pipeline efficiency (mean / busiest stage compute share)', p.scope, p.host,
+  st.fmean / nullif(st.fmax, 0), 'fraction', 'share', 1, 'atom:pp_stage_seconds_total', 'atom:pp_stage_seconds_total'
+  FROM p, st
+UNION ALL SELECT 'engine', 'producer pd-send queue ms/send (worst stage)', p.scope, p.host, st.qmax, 'ms', 'time', -1,
+  'atom:pd_send_phase_seconds', 'atom:pd_send_phase_seconds' FROM p, st
+UNION ALL SELECT 'engine', 'producer deferred free held, all legs', p.scope, p.host,
+  (SELECT sum(mean_held) FROM atom_deferred_free_legs), 'requests', 'level', -1,
+  'atom:requests_deferred_free_seconds_total', 'atom:requests_deferred_free_seconds_total' FROM p
+UNION ALL SELECT 'engine', 'producer admission gate closed share (most closed gate, pp_inflight excluded)', p.scope, p.host,
+  (SELECT max(closed_share) FROM atom_admission_gates WHERE gate != 'pp_inflight'), 'fraction', 'share', -1,
+  'atom:prefill_admission_gate_seconds_total', 'atom:prefill_admission_gate_seconds_total' FROM p
+UNION ALL SELECT 'engine', 'producer Store rank-loads/s', p.scope, p.host, iif(sl.status = 'measured', sl.loads / sl.ws, NULL),
+  '1/s', 'rate', 0, 'store load summary ([OFFLOAD-LOAD-PROF])', '[OFFLOAD-LOAD-PROF] lines (OFFLOAD_PROFILE=1)' FROM p, sl
+UNION ALL SELECT 'engine', 'producer Store load queued -> ready p90 ms', p.scope, p.host, sl.l90, 'ms', 'time', -1,
+  'store load summary ([OFFLOAD-LOAD-PROF] d2g)', 'the [OFFLOAD-LOAD-PROF] d2g field' FROM p, sl
+UNION ALL SELECT 'engine', 'GC pause share (busiest engine process)', x.scope, x.host, gc.share, 'fraction', 'share', -1,
+  'atom:gc_pause_seconds', 'atom:gc_pause_seconds'
+  FROM (SELECT node, scope, host FROM p UNION ALL SELECT node, scope, host FROM d) x LEFT JOIN gc USING (node)
+UNION ALL SELECT 'engine', 'decode context per row (K tokens)', scope, host, ctx / nullif(rows, 0) / 1e3, 'Ktok', 'level', 0,
+  'atom:decode_context_tokens / atom:decode_batch_size', 'atom:decode_context_tokens' FROM d
+UNION ALL SELECT 'engine', 'decode generated tok/s', scope, host, gen, 'tok/s', 'rate', 1, 'atom:generation_tokens',
+  'atom:generation_tokens' FROM d
+UNION ALL SELECT 'engine', 'decode acceptance length (tokens a verify step)', scope, host, 1 + acc / nullif(mtp_steps, 0),
+  'tokens', 'level', 1, 'atom:mtp_accepted_tokens / atom:mtp_decode_steps', 'atom:mtp_accepted_tokens, atom:mtp_decode_steps'
+  FROM d
+UNION ALL SELECT 'engine', 'decode preemptions/s', scope, host, pre, '1/s', 'rate', -1, 'atom:preemptions',
+  'atom:preemptions' FROM d
+UNION ALL SELECT 'engine', 'decode P->D transfer p90 s', scope, host, x90, 's', 'time', -1,
+  'atom:pd_kv_transfer_seconds buckets', 'atom:pd_kv_transfer_seconds buckets' FROM d;

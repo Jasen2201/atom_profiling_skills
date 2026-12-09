@@ -65,14 +65,16 @@ WHERE s.ts_prev IS NOT NULL AND s.f IS NOT NULL AND s.sps IS NOT NULL
 ORDER BY s.node, s.stage, s.ts;
 
 -- Per PP stage over the window: F, R, X = 1 - F - R, GPU s, steps, GPU ms/step, GPU us per new token
--- (the head's new tokens of the same intervals) and its F = 1 rate at the window's mix.
+-- (the head's new tokens of the same intervals) and its F = 1 rate at the window's mix. R and X are NULL when
+-- no interval carries the upstream-wait part (not measured, never 0).
 CREATE PERFETTO TABLE atom_cap_stage(
   stage LONG, window_s DOUBLE, f DOUBLE, r DOUBLE, x DOUBLE, gpu_s DOUBLE, steps DOUBLE, ms_step DOUBLE,
   tok DOUBLE, us_tok DOUBLE, rate_f1 DOUBLE
 ) AS
 WITH h AS (SELECT sum(tok_per_s * dt) AS tok FROM atom_v_feed_iv),
 s AS (
-  SELECT stage, sum(dt) AS T, sum(f * dt) AS g, sum(coalesce(r, 0) * dt) AS rr, sum(steps_per_s * dt) AS n
+  SELECT stage, sum(dt) AS T, sum(f * dt) AS g, iif(count(r) = 0, NULL, sum(coalesce(r, 0) * dt)) AS rr,
+    sum(steps_per_s * dt) AS n
   FROM atom_v_stage_iv GROUP BY stage
 )
 SELECT s.stage, s.T AS window_s, s.g / s.T AS f, s.rr / s.T AS r, 1 - (s.g + s.rr) / s.T AS x, s.g AS gpu_s, s.n AS steps,
@@ -143,10 +145,10 @@ CREATE PERFETTO TABLE atom_cap_loop(
   measured_over_bound DOUBLE
 ) AS
 WITH c AS (SELECT CAST(EXTRACT_ARG(arg_set_id, 'debug.conc') AS DOUBLE) AS conc FROM slice WHERE name = 'profiling window' LIMIT 1),
-m AS (
-  SELECT sum(iif(track = 'request queue seconds/s', mean, 0)) AS q_s, sum(iif(track = 'requests queued/s', mean, 0)) AS q_n,
-    sum(iif(track = 'requests_running', mean, 0)) AS run, sum(iif(track = 'requests finished/s', mean, 0)) AS fin,
-    sum(iif(track = 'requests_parked_kv_load', mean, 0)) AS parked
+m AS (  -- an absent series stays NULL (sum over no row), never 0
+  SELECT sum(iif(track = 'request queue seconds/s', mean, NULL)) AS q_s, sum(iif(track = 'requests queued/s', mean, NULL)) AS q_n,
+    sum(iif(track = 'requests_running', mean, NULL)) AS run, sum(iif(track = 'requests finished/s', mean, NULL)) AS fin,
+    sum(iif(track = 'requests_parked_kv_load', mean, NULL)) AS parked
   FROM atom_proc_counter_mean WHERE role = 'scheduler (engine metrics)'
 ),
 th AS (SELECT count(*) AS n, sum(iif(follow_up, 1, 0)) AS fu, sum(iif(follow_up, think_s, 0)) AS think FROM atom_agentx_turn),
@@ -173,7 +175,9 @@ SELECT 1800 AS ord, 'capacity' AS section, 'compute-bound rate A' AS item,
   printf('%,d new tok/s (stage %d, %.3f us/new tok); measured %,d = %.1f%% of A', CAST(round(a_tok_s) AS INT),
     binding_stage, us_tok, CAST(round(measured_tok_s) AS INT), 100 * measured_over_a) AS value,
   printf('A = new tokens / the binding stage''s GPU s (F x wall) at the window''s own pass mix; measured / A = its F '
-    || '(R %.3f upstream wait, X %.3f other); full-step and pipeline ceilings: capacity.py', r, x) AS note
+    || '(%s); full-step and pipeline ceilings: capacity.py',
+    iif(r IS NULL, 'R upstream wait and X other not measured: no upstream-wait part', printf('R %.3f upstream wait, X %.3f other', r, x)))
+    AS note
 FROM atom_cap_a
 UNION ALL
 SELECT 1801, 'capacity', printf('stage %d pass time (30 s fit)', f.stage),
@@ -185,12 +189,14 @@ SELECT 1801, 'capacity', printf('stage %d pass time (30 s fit)', f.stage),
 FROM atom_cap_fit30 f JOIN atom_cap_a a ON f.stage = a.binding_stage
 UNION ALL
 SELECT 1810, 'capacity', 'closed loop (Little)',
-  printf('C %.0f: %.1f in service, %.3f req/s, out of service Z %.2f s (think %.2f s/request); bound with the producer '
-    || 'queue gone %.2f req/s (measured %.1f%% of it)', conc, inflight, finished_per_s, z_s, think_per_req_s, bound_req_s,
-    100 * measured_over_bound),
-  printf('cycle %.2f s = latency %.2f + Z %.2f; queue %.2f s (Store-load park %.2f s of it), running %.2f s; decode held at '
+  printf('C %.0f: %.1f in service, %.3f req/s, out of service Z %.2f s (%s); bound with the producer '
+    || 'queue gone %.2f req/s (measured %.1f%% of it)', conc, inflight, finished_per_s, z_s,
+    iif(coalesce(follow_ups, 0) = 0, 'no follow-up turns: think not measured', printf('think %.2f s/request', think_per_req_s)),
+    bound_req_s, 100 * measured_over_bound),
+  printf('cycle %.2f s = latency %.2f + Z %.2f; queue %.2f s (Store-load park %s of it), running %s; decode held at '
     || 'its current step time (capacity.py also lets it slow)', cycle_s, latency_s, z_s, producer_queue_s,
-    coalesce(store_park_s, 0), coalesce(producer_running_s, 0))
+    iif(store_park_s IS NULL, 'not measured (no atom:requests_parked_kv_load)', printf('%.2f s', store_park_s)),
+    iif(producer_running_s IS NULL, 'not measured (no atom:requests_running)', printf('%.2f s', producer_running_s)))
 FROM atom_cap_loop WHERE bound_req_s IS NOT NULL
 UNION ALL
 SELECT 1811, 'capacity', 'knee N*',
@@ -202,6 +208,7 @@ SELECT 1811, 'capacity', 'knee N*',
 FROM atom_cap_loop WHERE knee IS NOT NULL
 UNION ALL
 SELECT 1800, 'capacity', 'compute-bound rate A', 'not measured', 'no PP stage engine metrics in the window'
+  || coalesce('; ' || (SELECT status FROM atom_coverage WHERE family = 'pp-stage' AND NOT measured LIMIT 1), '')
 WHERE NOT EXISTS (SELECT 1 FROM atom_cap_a)
 UNION ALL
 SELECT 1801, 'capacity', printf('stage %d pass time (30 s fit)', binding_stage), 'not measured',
@@ -212,5 +219,7 @@ SELECT 1810, 'capacity', 'closed loop (Little)', 'not measured',
   CASE WHEN NOT EXISTS (SELECT 1 FROM atom_cap_loop) THEN 'no client records or no point concurrency in the trace'
     WHEN (SELECT z_s FROM atom_cap_loop) < 0 THEN (SELECT printf('more requests in service (%.0f) than the point''s C (%.0f): '
       || 'requests overlap in a conversation, the client is not a closed loop of C', inflight, conc) FROM atom_cap_loop)
+    WHEN (SELECT producer_queue_s FROM atom_cap_loop) IS NULL THEN 'producer queue time not measured (no '
+      || 'atom:request_queue_time_seconds of the prefill server): no cycle without the producer queue'
     ELSE 'no cycle without the producer queue (latency - queue + Z <= 0)' END
 WHERE NOT EXISTS (SELECT 1 FROM atom_cap_loop WHERE bound_req_s IS NOT NULL);

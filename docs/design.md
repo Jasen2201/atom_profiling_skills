@@ -379,6 +379,19 @@ owner fixed rsync over ssh and the human fallback; code: `/usr/bin/rsync` and
 `/usr/bin/ssh` exist in the container; `BatchMode=yes` turns a password prompt
 into an error instead of a hang. Rejected: paramiko, a new dependency.
 
+Amended for sysprof (D52): its remote steps run behind the user's exec
+prefixes, `[[host]].exec` then `[[node]].exec` (`exec_prefix`, `exec_argv`;
+the harness's `transport.py` keeps the same rules), and `exec_prefix` falls back to `SSH` to the host when the user gives none,
+so ssh in batch mode stays the default. `exec_argv` refuses an argument a
+remote shell would split or expand; such data goes on the program's stdin.
+Without a shared file system `install_file` writes the runtime through the
+prefix, and the agent's `pack` sends results back as a tar stream on stdout.
+Basis: a server's pid namespace is often inside a container that ssh alone
+does not reach (`docker exec`), and the skill names no site's transport.
+Rejected: ssh only, which cannot enter a container; scp or rsync for the
+runtime, which assume sshd and a shell on the far side. L1-L3 keep `fetch`
+as above.
+
 **D9. Clock offsets.** Per remote host, one ssh session running
 `python3 -uc` with a loop that prints `int(time.time()*1e9)` for each line it
 reads; `clock_offset` writes a line, times the stamp's return, ten times.
@@ -401,6 +414,16 @@ that reorders one token's spans across hosts would pass; a
 `while read; do date +%s%N; done` loop, which needs no Python but measured
 an RTT of 0.6 ms and an offset of 0.25 ms, a quarter of the threshold spent
 on fork time; one ssh per stamp, as before #44, wrong by half its 3 s RTT.
+
+Amended for sysprof (D52): `clock_offset(exec=<prefix>, agent=<path>)` keeps
+this method, one session asked for ten stamps with the smallest RTT kept,
+and runs the loop as `<prefix> <python> -I <agent> stamp-loop` (method
+`exec`; `[]` is the local host, method `local`). With no `exec`, the session
+is `SSH` as above. A container shares its host's clock, so one offset per
+host; sysprof takes it at the run's start and end and warns when they
+differ by more than 1 ms. Basis: the D8 amendment; the stamp loop is the
+measured part of D9, not ssh. Rejected: one offset per container, which
+measures the same clock again.
 
 **D10. Dependencies.** Each SKILL.md names the check, the offer and the
 install command for its own tools; `conventions.md` states the rule and the
@@ -438,6 +461,12 @@ interval itself only as a fallback", and the principle cites Goal 2 as its
 source. The settlement stays narrow: (3) runs only after the user agrees, for
 a bounded N, starts no ATOM process, only reads `/metrics`, and is recorded in
 `intrusions`.
+
+Amended for sysprof (D54): sysprof runs the skill's own `/metrics` scraper
+(`runtime/atom_sysprof_metrics.py`), the own scraper rejected above for L1.
+sysprof's self-contained path has no Prometheus server: the user brings
+ROCm/ATOM main, AIPerf and these skills, nothing else, and (2) and (3) above
+need a Prometheus. L1 keeps D12 unchanged.
 
 **D13. Timeline builder.** `l1_timeline.py` loads ATOM's
 `.github/scripts/aiperf_to_chrome_trace.py` from ATOM_ROOT with `importlib`,
@@ -1068,7 +1097,7 @@ and `--aiperf-log PATH` add `e2e.failures`, each value an integer or null:
 - `kv_transfer`: distinct request ids in the decode logs' `[CONSUMER] req
   <id> failed;` and `[CONSUMER] Producer reported transfer failure for req
   <id>` lines; null when aggregated or with no decode log.
-- `cancelled`: `cancelled=` of AIPerf's `Phase <phase> complete |
+- `cancelled`: `cancelled=` of AIPerf's `Phase <phase> [(<kind>)] complete |
   completed=..., cancelled=...` line in `<artifact dir>/logs/aiperf.log`
   (thousands separators allowed); null with no AIPerf log.
 - `empty_replies`: the phase's AIPerf records whose `error.type` is
@@ -1382,6 +1411,108 @@ broken page per D49 check, check 2's twice: an inline SVG
 `<image href="https://...">`, and a `<style>` holding
 `image-set("https://...")`. Basis: #61 A2; D34. Rejected: fixtures
 copied from the acceptance runs, megabytes of traces for fields a few lines hold.
+
+### System level (sysprof)
+
+**D52. The skill and its harness.** `skills/sysprof`, name
+`atom-system-profile`, listed in D1's `skills` as `./skills/sysprof`. Its
+user needs ROCm/ATOM main, AIPerf and these skills, nothing else.
+`python -m atom.sysprof profile` (`src/atom/sysprof/harness/`, stdlib only
+except `analyze`) records one run directory in one of three modes: observe
+(the user runs the servers and AIPerf; the harness starts its observers
+only), attach (the servers already run with the hook env `profile env`
+prints; the harness adds AIPerf per point and the sweep's stop rules, and
+never signals a server) and launch (the user's launch commands started with
+the hook env and the run marker `ATOM_SYSPROF_RUN`, torn down after the
+sweep). The procedure is discover (`profile init`), plan (`profile plan`,
+exit 3 until confirmed), check (`profile check`, read-only, signals no
+process), gate, run, analyze (`profile analyze`) and report. The gate is the
+user's confirmation (`--confirm`) or the task's authority recorded in the
+spec (`[gate] confirm = "given"`), then the site's optional
+`gate.acquire / check / release` commands; the skill ships no site's
+commands. Stop rules: an error rate above 0.10 stops the sweep (a higher
+concurrency on a failing deployment measures nothing better;
+`on_errors = "continue"` keeps going), then a P90 TPOT limit, flat total
+tok/s, a server down, the time budget and `gate.check`. Launch-mode teardown
+sends SIGTERM to each recorded process group, then SIGKILL after
+`ATOM_SHUTDOWN_TIMEOUT_S` plus a grace to the group's members that carry the
+run marker; detached processes with the marker and ATOM's weight-cache
+daemons are reported, never killed; VRAM still held after it holds
+`gate.release` unless `on_held_vram = "release"`. Basis: principle: Observe
+by default; L3 and sysprof launch, each behind its gate (the hook arms only
+at interpreter start); principle: Ask before touching shared state.
+Rejected: observe only, where the user drives every point and its stop
+rules by hand; moving a site's private perf tooling in whole, which encodes
+one deployment's recipes and one site's leasing.
+
+**D53. Declared dependencies and Python floors.** Analysis: the `perfetto`
+package 0.59.1 and `trace_processor_shell` v59.1. `profile check` reports
+both; the agent offers `pip install --target
+/workspace/.cache/atom-profiling/perfetto/0.59.1 perfetto==0.59.1` and runs
+it only after consent (an `install` intrusion); `ATOM_SYSPROF_TP_BIN` names
+the binary; without one, after consent, the agent fetches the package's
+SHA-pinned binary (a `download` intrusion) and names it there. Stack samples: austin 4.x, optional, installed by the
+user and never vendored (GPL-3.0+, started by the collector as a separate
+process); without it the card says `not measured: no stack samples`.
+Python: 3.12 for a recorded server (the hook uses `sys.monitoring`; below
+3.12 nothing is recorded in that process and `profile check` says so per
+server); 3.10 on each host for the node sampler and the agent (else a
+`[[host]] python` or `node_telemetry = "container"`). The analysis never
+imports ATOM. D11's rejection of Perfetto protobuf covers the L1-L3
+converters; sysprof's trace and its SQL views need trace_processor. Basis:
+D10; principle: Reuse existing code and dependencies first. Rejected:
+rewriting about 8k lines of SQL views and the trace writer in stdlib.
+
+**D54. The skill's own `/metrics` scraper** (amends D12 for sysprof). Each
+server's `url + /metrics` and the router's `--prometheus-port`, every 10 s
+(the readers' intervals assume it), one record per target and round stamped
+at that target's fetch midpoint, a failed fetch an error record (`target
+down N of M rounds`, never an absent series); keep-list: every `atom:` and
+`mesh_` counter, gauge, `_sum` and `_count`, and buckets only of the
+histograms read as window quantiles; gzipped at stop; `targets.json` maps
+targets to nodes and names the keep-list version. A Mooncake master's
+`/metrics` is a third-party process of the deployment: a target kind that
+is off unless `[record] mooncake = true`. SCHED_IDLE, nice 19, HTTP GET
+only. Basis: the self-contained path has no Prometheus server; the readers
+need raw 10 s counters and per-window quantiles. Rejected: AIPerf's
+`server_metrics_export`, whose histograms are whole-window only (observe
+mode falls back to it without the scraper).
+
+**D55. Findings, checker, statuses.** `profile analyze` writes
+`findings.md` with the block `layer: sysprof`: `run`, `mode` (observe,
+attach, launch), `points` (point, status, analysis, card, verdict),
+`clock_offsets`, `intrusions` (D6's kinds plus `launch`, `load` and
+`uncapped analysis`), `viewers` and `notes`; `REQUIRED["sysprof"]` holds
+them. `accept.py sysprof <run_dir>` (D33) also checks: `run.json`
+names the block's run and mode; each point has its `sysprof-point.json`;
+an analysed point (`ok`) has its card, verdict and trace, and any other
+point says why (`not run: ...`, `failed: ...`); each clock offset has a
+method, and a null offset the method `not measured: <why>`; an attach or
+launch run with points records a `load` intrusion, a launch run with points
+a `launch` one, and an observe run neither. An absent input prints its exact status, never a 0 or a
+pass: `not measured: <why>`, `not applicable: <why>`, `not judged: <terms>
+not measured`, `not recorded: ...`, `not comparable: ...`, each keyed in
+`atom.coverage` (M-PR, M-SCR, M-NODE, M-GPU, M-HOOK, M-AUS, M-REC, M-LOG,
+M-DT, M-OFF, M-IA, M-CEIL, M-PUB, M-NA). Basis: D6, D33; principle:
+Upstream defects are measured, not blocking. Rejected: dropping a criterion
+whose input is absent, which reads as a pass.
+
+**D56. The engine instrumentation sysprof reads.** ROCm/ATOM main's
+`/metrics`, logs and process titles alone give the hook's spans, node
+telemetry, AIPerf, the router and most of the card. ROCm/ATOM#4348 (open)
+adds the engine tracepoints (per request, per transfer, per PP pass; the
+`atom.tp` views). ROCm/ATOM#4369 (open) adds per-stage PP time, P/D send
+phases, deferred-free seconds, admission stops and GC pauses
+(`atom:pp_stage_seconds_total`, `atom:pp_stage_steps_total`,
+`atom:pd_send_phase_seconds`, `atom:requests_deferred_free_seconds_total`,
+`atom:prefill_admission_stops_total`,
+`atom:prefill_admission_gate_seconds_total`, `atom:gc_pause_seconds`).
+Without a family, every row that needs it prints `not measured: needs
+<metric> (ROCm/ATOM#4369 (open)); this ATOM build does not export it`. ATOM
+main has no `atom:forward_steps_total`; `atom:decode_batch_size_count`
+of `dp_rank="0"` stands in for the decode steps, labelled as a stand-in.
+Basis: D55. Rejected: waiting for the PRs before shipping, which leaves
+main's users with nothing.
 
 ### Checker, tests, gate
 
