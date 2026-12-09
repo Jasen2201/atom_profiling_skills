@@ -67,9 +67,12 @@ The collector samples only processes whose drain file proves they are armed.
 Check a recording: every armed process has a drain file, the export log lists
 no missing or refused targets, and `records lost` is 0.
 
-Engine tracepoints (per request, per transfer, per PP pass) need the small
-`tp` patch in the engine tree (`atom/sysprof/tp.py` plus call sites); the hook
-arms it when the tree has it.
+Engine tracepoints (per request, per transfer, per PP pass) need the engine's
+tracepoint module and its call sites: ATOM carries them as
+`atom.utils.tracepoints`; an older tree needs the small `tp` patch
+(`atom/sysprof/tp.py` plus call sites). The hook arms the first of the two the
+tree has (same API and kind numbers); `src/atom/sysprof/tp.py` stays the
+decoder's source of kind names.
 
 ## (ii) Export one trace
 
