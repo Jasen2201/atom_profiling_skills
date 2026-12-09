@@ -122,6 +122,7 @@ _TRIGGER_CODES: dict[int, tuple[str, object]] = {}  # id(code) -> (role, code)
 _SPEC: dict[str, list[list]] = {}  # the armed role's: module -> [[qualname, label, flags, fid], ...]
 _TARGETS: dict[int, dict] = {}  # fid -> resolved target
 _FID: dict[int, int] = {}  # id(code) -> fid (targets only; codes kept alive in _TARGETS)
+_LOADED: set[str] = set()  # modules the armed role looked its targets up in
 _TSLOT: dict[int, int] = {}  # threading.get_ident() -> slot
 _SLOT_SEQ = itertools.count(1)
 _SEQ = itertools.count()  # one ring cursor for every thread: next() is atomic under the GIL
@@ -290,12 +291,15 @@ def _resolve_module(module) -> None:
         _FID[id(code)] = fid
         _enable(_TARGETS[fid])
         changed = True
+    if name not in _LOADED:  # a target still missing now is absent from its module
+        _LOADED.add(name)
+        changed = changed or any(e[3] not in _TARGETS for e in _SPEC.get(name, ()))
     if changed:
         _write_header()
 
 
 class _Loader(importlib.abc.Loader):
-    """The kit's pattern (kit_step_markers.py:115-128): run the real loader, then resolve."""
+    """Run the real loader, then resolve."""
 
     def __init__(self, inner):
         self.inner = inner
@@ -768,8 +772,11 @@ def _write_header() -> None:
     # them mid-iteration (the drainer writes headers too)
     targets = list(_TARGETS.values())
     table = [{k: v for k, v in t.items() if k != "code"} for t in targets]
-    done = {t["fid"] for t in targets}
-    missing = [{"fid": e[3], "module": m, "qualname": e[0], "label": e[1]}
+    done, loaded = {t["fid"] for t in targets}, set(_LOADED)
+    # why: absent from a module the process imported, or its module never imported (a path not run)
+    missing = [{"fid": e[3], "module": m, "qualname": e[0], "label": e[1],
+                "why": "not found in its module" if m in loaded else "module not imported",
+                **({"optional": True} if "opt" in _flag_tokens(e[2])[0] else {})}
                for m, es in list(_SPEC.items()) for e in es if e[3] not in done]
     doc = {"meta_version": 2, "role": _S["role"], "pid": os.getpid(), "ppid": os.getppid(),
            "title": _S.get("title", ""), "comm": _S.get("comm", ""),
@@ -777,7 +784,7 @@ def _write_header() -> None:
            "start_ticks": _S.get("start_ticks"), "clk_tck": os.sysconf("SC_CLK_TCK"),
            "drain": os.path.basename(_S.get("drain_path") or ""),
            "triggers": [":".join(t) for t in _ROLES[_S["role"]]["triggers"]],
-           "targets": table, "missing": missing, "ncpu": _S["ncpu"],
+           "targets": table, "missing": missing, "missing_n": len(missing), "ncpu": _S["ncpu"],
            "errors": list(_S.get("errors", [])), "errors_total": _S.get("errors_total", 0),
            "threads_overflow": max(0, int(repr(_SLOT_SEQ)[6:-1]) - SHARED_SLOT),
            "args_mode": _S.get("args_mode", "default"), "arg_faults": _ARG_FAULTS[0],
@@ -937,6 +944,7 @@ def _disarm_child() -> None:
     _SPEC.clear()
     _TARGETS.clear()
     _FID.clear()
+    _LOADED.clear()
     _TSLOT.clear()
     for key in ("on_gc", "drain_stop", "drain_path", "drain_thread", "title", "comm", "errors", "errors_total",
                 "start_ticks", "caps", "nco", "nlow", "tp_state", "tp_names"):
@@ -1778,7 +1786,8 @@ _TOY_SPANS = (
     "toyhead:Head.tag=tag@arg:h=name", "toyhead:Head.items=gen.items@gen@arg:n=n",
     'toyhead:Head.xfer=pd.xfer@arg:nonce=request_data["nonce"]@arg:blocks=len(request_data["blocks"])',
     "toyhead:Head.items2=gen.refused", "toyhead:Head.wait_head=loop.idle_wait",
-    "toyhead:bg_work=bg.work", "toyhead:Head.missing=nope",
+    "toyhead:bg_work=bg.work", "toyhead:Head.missing=nope", "toyhead:Head.gone=gone.opt@opt",
+    "toyabsent:f=absent.module",
 )
 
 # Two roles, one config for every process (as in a server): a process arms the role
@@ -1838,8 +1847,8 @@ _TOY_ROLE_SPANS = (
 
 
 class _DelegatingFinder(importlib.abc.MetaPathFinder):
-    """kit_step_markers' finder (the kit's node/pyhook): asks every other finder on
-    sys.meta_path, ours included, and wraps the loader; ours asks it back (review B1)."""
+    """A delegating finder (another start-up hook's): asks every other finder on
+    sys.meta_path, ours included, and wraps the loader; ours asks it back."""
 
     def __init__(self, names):
         self.names, self.wrapped = names, []
@@ -1988,10 +1997,13 @@ def _selftest() -> int:
         print(f"  cpu-timed slices: {len(cpu)}; schedule wall/cpu ms = "
               f"{sum(s[3] for s in cpu if s[1] == 'schedule') / 1e6:.2f} / "
               f"{sum(s[6] for s in cpu if s[1] == 'schedule') / 1e6:.2f}")
+    miss = {m["label"]: (m.get("why"), m.get("optional", False)) for m in out["meta"]["missing"]}
     ok = (by["head.step"][0] == passes and by["dispatch.rpc"][2] == passes // 97 + 1
           and by["gen.items"][0] == passes * 4 and out["stats"]["open"] == 0 and out["gc"]
           and by.get("bg.work", [0])[0] == 1 and out["stats"]["orphan_exits"] >= 1
-          and out["meta"]["role"] == "pp_head")
+          and out["meta"]["role"] == "pp_head"
+          and miss == {"nope": ("not found in its module", False), "gone.opt": ("not found in its module", True),
+                       "absent.module": ("module not imported", False)})
     args_ok = _selftest_args(out, passes)
     st = _start_ticks()
     ok &= os.path.basename(_S["drain_path"]) == drain_name(socket.gethostname(), os.getpid(), st)
@@ -2028,7 +2040,7 @@ def disarm():
 
 def _selftest_tp():
     """The engine's tracepoint module when importable, else a stand-in with its interface
-    as atom.utils.tracepoints (the kit's copy runs outside any ATOM tree) ->
+    as atom.utils.tracepoints (a copy of the runtime runs outside any ATOM tree) ->
     (module, "real <its name>" | "stand-in")."""
     tp, _ = _tp_module()
     if tp is not None:

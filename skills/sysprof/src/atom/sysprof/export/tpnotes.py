@@ -9,20 +9,23 @@
 cross processes and nodes. A note is an instant of category ``tp`` named
 ``tp.NAMES[kind]`` (the drain header's names first) with int args ``tp`` (the kind),
 ``a``, ``b``, ``instance`` (the noting process life), ``seq_key`` where the note carries
-a seq.id, and ``hit_tokens`` / ``prompt_tokens`` on ``d.landed``. Flows, each link its
-own flow id:
+a seq.id, ``hit_tokens`` / ``prompt_tokens`` on ``d.landed``, and on pd.submit / pd.exec /
+pd.done ``ctp`` (the consumer TP rank: b >> 32 since ROCm/ATOM#4348, 0 on an older note) and
+``blocks`` / ``ok`` (b & 0xFFFFFFFF). Flows, each link its own flow id:
 
   * one request inside one process life, by seq_key, in time order (P head:
     req.arrive -> req.admit -> d.first -> pd.handoff; D: req.arrive -> req.admit ->
     d.recv -> d.landed -> d.first);
   * one P->D transfer, by its key, from the D request's first d.recv (a re-admission
     after preemption notes it again): the P head pd.handoff nearest to it -> that
-    d.recv -> each P stage process's first pd.submit (the D's ask); on a stage the k-th
-    submit -> the k-th exec of the key (one FIFO executor), an exec -> the next done of
-    the key on its thread; each stage's last pd.done -> the D's d.landed;
+    d.recv -> each P stage process's first pd.submit of each consumer TP rank (the D
+    rank's ask); on a stage, per consumer rank, the k-th submit -> the k-th exec of the
+    key (one FIFO executor), an exec -> the next done of the key on its thread; each
+    stage's last pd.done -> the D's d.landed;
   * one PP pass, by (P node, metadata batch seq > 0): the last head pp.batch up to
-    1 ms after a stage's pp.stage_recv (the head notes after its fan-out send; a
-    whole-table fallback repeats the seq later) -> that recv -> its next pp.stage_done.
+    1 ms after a stage's pp.stage_recv (#4348 notes it before the fan-out send, so it
+    precedes every recv; the 1 ms covers an older patch's note after the send) -> that
+    recv -> its next pp.stage_done.
 
 seq.id restarts at every launch, so seq_key = tp.key(INSTANCE, seq.id), INSTANCE =
 tp.key(host, pid, start_ticks) of the writer's life (its drain header): the value
@@ -75,6 +78,7 @@ class TpNotes:
         self.a, self.b, self.seq, self.life = array("q"), array("q"), array("q"), array("I")
         self.lives: list[dict] = []
         self._life_of: dict[str, int] = {}
+        self.shift_ns = 0  # added to the notes add() takes (the noting node's clock offset)
 
     def __len__(self) -> int:
         return len(self.ts)
@@ -92,7 +96,7 @@ class TpNotes:
             self.lives.append({"node": node_idx, "tag": tag, "names": {**T.NAMES, **nt.names},
                                "instance": T.key(meta.get("host"), meta.get("pid"), meta.get("start_ticks"))})
         inst = self.lives[li]["instance"]
-        m2e, (t0, t1) = spans["mono_to_epoch"], t_range
+        m2e, (t0, t1) = spans["mono_to_epoch"] + self.shift_ns, t_range
         n_in = n_out = n_thread = 0
         for ts, slot, kind, a, b in nt:
             e = ts + m2e
@@ -124,7 +128,9 @@ class TpNotes:
         by_seq: dict[int, list[int]] = defaultdict(list)
         handoff: dict[int, list[int]] = defaultdict(list)
         recv: dict[int, list[int]] = defaultdict(list)
-        sends: dict[int, dict[int, dict[int, list[int]]]] = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+        # key -> stage life -> consumer TP rank -> kind -> notes
+        sends: dict[int, dict[int, dict[int, dict[int, list[int]]]]] = defaultdict(
+            lambda: defaultdict(lambda: defaultdict(lambda: defaultdict(list))))
         landed: dict[int, list[int]] = defaultdict(list)
         pp_batch: dict[tuple[int, int], list[int]] = defaultdict(list)
         pp_recv: dict[tuple[int, int], list[int]] = defaultdict(list)
@@ -141,7 +147,7 @@ class TpNotes:
                     recv_seen.add(seq[i])
                     recv[a[i]].append(i)
             elif k in SEND:
-                sends[a[i]][life[i]][k].append(i)
+                sends[a[i]][life[i]][b[i] >> 32][k].append(i)
             elif k == T.D_LANDED:
                 landed[seq[i]].append(i)
             elif k in (T.PP_BATCH, T.PP_STAGE_RECV, T.PP_STAGE_DONE) and a[i] > 0:
@@ -161,27 +167,31 @@ class TpNotes:
                 h = _nearest(hs, ts, ts[r])
                 if h is not None:
                     out.append((h, r, "handoff"))
-            for per_kind in sends.get(key, {}).values():
-                subs, exs, dns = per_kind[T.PD_SUBMIT], per_kind[T.PD_EXEC], per_kind[T.PD_DONE]
-                first = (subs or exs or dns)[0]
-                r = _before(rs, ts, ts[first])
-                src = r if r is not None else _before(hs, ts, ts[first])
-                if src is not None and subs:
-                    out.append((src, subs[0], "ask"))
-                if subs and len(subs) == len(exs):  # fail closed: a lost note would shift every pair
-                    out += [(s, e, "queue") for s, e in zip(subs, exs, strict=True)]
-                per_thread: dict[int, list[list[int]]] = defaultdict(lambda: [[], []])
-                for e in exs:
-                    per_thread[self.track[e]][0].append(e)
-                for d in dns:
-                    per_thread[self.track[d]][1].append(d)
-                for e_l, d_l in per_thread.values():
-                    if len(e_l) == len(d_l):
-                        out += [(e, d, "write") for e, d in zip(e_l, d_l, strict=True)]
-                if dns and r is not None:
-                    ld = landed.get(seq[r], [])
+            for per_rank in sends.get(key, {}).values():
+                last = None  # (the stage's last done, its d.recv)
+                for per_kind in per_rank.values():
+                    subs, exs, dns = per_kind[T.PD_SUBMIT], per_kind[T.PD_EXEC], per_kind[T.PD_DONE]
+                    first = (subs or exs or dns)[0]
+                    r = _before(rs, ts, ts[first])
+                    src = r if r is not None else _before(hs, ts, ts[first])
+                    if src is not None and subs:
+                        out.append((src, subs[0], "ask"))
+                    if subs and len(subs) == len(exs):  # fail closed: a lost note would shift every pair
+                        out += [(s, e, "queue") for s, e in zip(subs, exs, strict=True)]
+                    per_thread: dict[int, list[list[int]]] = defaultdict(lambda: [[], []])
+                    for e in exs:
+                        per_thread[self.track[e]][0].append(e)
+                    for d in dns:
+                        per_thread[self.track[d]][1].append(d)
+                    for e_l, d_l in per_thread.values():
+                        if len(e_l) == len(d_l):
+                            out += [(e, d, "write") for e, d in zip(e_l, d_l, strict=True)]
+                    if dns and (last is None or ts[dns[-1]] >= ts[last[0]]):
+                        last = (dns[-1], r)
+                if last is not None and last[1] is not None:  # the stage's last done, whichever rank's
+                    ld = landed.get(seq[last[1]], [])
                     if ld:
-                        out.append((dns[-1], ld[0], "landing"))
+                        out.append((last[0], ld[0], "landing"))
         for (node, n), rcv in pp_recv.items():
             hb = pp_batch.get((node, n), [])
             for r in rcv:
@@ -222,6 +232,8 @@ class TpNotes:
                 args["seq_key"] = self.seq[i]
             if k == T.D_LANDED:
                 args["hit_tokens"], args["prompt_tokens"] = b >> 32, b & 0xFFFFFFFF
+            elif k in SEND:  # consumer TP rank << 32 | blocks (ok on pd.done)
+                args["ctp"], args["ok" if k == T.PD_DONE else "blocks"] = b >> 32, b & 0xFFFFFFFF
             name = self.lives[self.life[i]]["names"].get(k) or f"tp.{k}"
             w.instant(self.track[i], self.ts[i], name, args, flows=out_f.get(i, ()),
                       terminating_flows=in_f.get(i, ()), category=CATEGORY)

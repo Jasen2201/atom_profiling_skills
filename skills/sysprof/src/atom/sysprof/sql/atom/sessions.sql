@@ -143,7 +143,7 @@ CREATE PERFETTO TABLE atom_sess_summary(
   match_rate DOUBLE, instances LONG, conversations LONG, multi_instance_conversations LONG,
   dup_conversation_turns LONG, conversation_agrees DOUBLE, small_growth LONG, at_floor LONG, rebuild_tok LONG,
   big_n LONG, big_tok LONG, avoidable_tok LONG, rebuild_share DOUBLE, big_share DOUBLE, avoidable_share DOUBLE,
-  avoidable_per_req DOUBLE
+  avoidable_per_req DOUBLE, cached_n LONG
 ) AS
 WITH t AS (SELECT * FROM atom_sess_turn),
 a AS (
@@ -157,7 +157,7 @@ a AS (
     avg(iif(prev_id IS NOT NULL AND turn > 0, conv_prev_id IS prev_id, NULL)) AS agrees,
     sum(growth >= 0 AND growth < (SELECT draft_lo FROM atom_sess_param)) AS small, sum(class = 'draft_rebuild') AS at_floor,
     sum(iif(class = 'draft_rebuild', over, 0)) AS rebuild, sum(class = 'big_loss') AS big_n,
-    sum(iif(class = 'big_loss', lost, 0)) AS big_tok
+    sum(iif(class = 'big_loss', lost, 0)) AS big_tok, count(cached) AS cached_n
   FROM t
 ),
 ct AS (SELECT conversation, turn, count(*) AS k, count(DISTINCT instance) AS ni FROM t GROUP BY conversation, turn),
@@ -172,15 +172,18 @@ SELECT m.pairing, w.source AS window, a.n AS requests, w.dur / 1e9 AS window_s, 
   iif(m.pairing = 'instance', a.agrees, NULL) AS conversation_agrees,
   a.small AS small_growth, a.at_floor, a.rebuild AS rebuild_tok, a.big_n, a.big_tok, a.rebuild + a.big_tok AS avoidable_tok,
   a.rebuild * 1.0 / a.computed AS rebuild_share, a.big_tok * 1.0 / a.computed AS big_share,
-  (a.rebuild + a.big_tok) * 1.0 / a.computed AS avoidable_share, (a.rebuild + a.big_tok) * 1.0 / a.n AS avoidable_per_req
+  (a.rebuild + a.big_tok) * 1.0 / a.computed AS avoidable_share, (a.rebuild + a.big_tok) * 1.0 / a.n AS avoidable_per_req,
+  a.cached_n
 FROM a, atom_sess_mode m, atom_sess_window w WHERE a.n > 0;
 
--- The verdict's P8 inputs from session pairing, and which pairing.
+-- The verdict's P8 inputs from session pairing, and which pairing; followups and cached_n (window requests whose
+-- record carries cached tokens) say when the avoidable shares are not measured (none paired, no cached tokens).
 CREATE PERFETTO VIEW atom_sess_avoidable(
   pairing STRING, requests LONG, computed DOUBLE, small_growth LONG, at_floor LONG, rebuild_tok DOUBLE, big_n LONG,
-  big_tok DOUBLE, match_rate DOUBLE
+  big_tok DOUBLE, match_rate DOUBLE, followups LONG, cached_n LONG
 ) AS
-SELECT pairing, requests, computed, small_growth, at_floor, rebuild_tok, big_n, big_tok, match_rate FROM atom_sess_summary;
+SELECT pairing, requests, computed, small_growth, at_floor, rebuild_tok, big_n, big_tok, match_rate, followups, cached_n
+FROM atom_sess_summary;
 
 -- Follow-ups (paired, turn > 0) by idle time (Store lookup age at arrival) and by gap (think + sub-agents):
 -- big losses, their rate and lost tokens per window request, and the share with sub-agents in the gap.

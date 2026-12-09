@@ -1,10 +1,11 @@
 """Shared helpers for the ATOM profiling skills.
 
 Skill scripts and tools import this module by path. It holds the ATOM
-checkout lookup, input fetching, clock offsets, the findings handoff block
-and its required keys, and environment redaction.
+checkout lookup, input fetching, the exec-prefix transport, clock offsets,
+the findings handoff block and its required keys, and environment redaction.
 """
 
+import base64
 import importlib.util
 import json
 import re
@@ -74,37 +75,110 @@ def fetch(srcs, run_dir) -> list:
 # Python 3.6, which lacks time.time_ns().
 _STAMP_LOOP = "import sys,time\nfor _ in sys.stdin: print(int(time.time()*1e9))"
 
+# What an argv item may hold through an exec prefix: ssh hands the argv to a
+# remote shell and docker exec does not, so only what both read alike passes.
+SAFE_ARG = re.compile(r"[A-Za-z0-9_./:=,@%+-]+")
 
-def clock_offset(host=None) -> dict:
-    """Clock offset of `host` against this host, as a findings row.
 
-    The local host is offset 0, method `local`. A remote host gets one ssh
+def exec_prefix(host=None, exec=None, node_exec=()) -> list:
+    """The argv prefix that runs a command on `host`: the user's `exec`
+    when given (`[]` = this host), else `SSH` to a remote host; then the
+    node's own prefix (`docker exec -i <ctr>`, say) when it has one."""
+    if exec is None:
+        local = host in (None, "localhost", socket.gethostname(), socket.getfqdn())
+        exec = [] if local else [*SSH, host]
+    return [*exec, *node_exec]
+
+
+def exec_argv(prefix, argv) -> list:
+    """The user's exec prefix (`[]` for this host) followed by `argv`.
+
+    Raises ValueError for an item a remote shell would split or expand; such
+    a value goes on the program's stdin instead.
+    """
+    bad = [str(x) for x in argv if not SAFE_ARG.fullmatch(str(x))]
+    if bad:
+        raise ValueError(f"not safe through an exec prefix (pass it on stdin): {bad}")
+    return [*prefix, *map(str, argv)]
+
+
+_INSTALL = ("import base64, os, sys\n"
+            "path, data = sys.argv[1], base64.b64decode({data!r})\n"
+            "os.makedirs(os.path.dirname(path), exist_ok=True)\n"
+            "with open(path + '.tmp', 'wb') as f:\n"
+            "    f.write(data)\n"
+            "os.replace(path + '.tmp', path)\n"
+            "print(len(data))\n")
+
+
+def install_file(prefix, src, dest, python="python3") -> int:
+    """Copy the local file `src` to the path `dest` behind the exec prefix.
+
+    `<python> -I - <dest>` runs a program read from stdin that holds the
+    file, so no shell, scp or shared file system is assumed. Returns the byte
+    count; raises RuntimeError when the far side did not write it.
+    """
+    data = Path(src).read_bytes()
+    program = _INSTALL.format(data=base64.b64encode(data))
+    run = subprocess.run(exec_argv(prefix, [python, "-I", "-", dest]), input=program.encode(),
+                         capture_output=True, check=False)
+    if run.returncode or run.stdout.split()[-1:] != [str(len(data)).encode()]:
+        err = run.stderr.decode(errors="replace").strip()[-500:]
+        raise RuntimeError(f"install of {dest} via {shlex.join(prefix) or 'this host'} failed: {err}")
+    return len(data)
+
+
+def clock_offset(host=None, *, exec=None, agent=None, python="python3") -> dict:
+    """Clock offset of a host against this host, as a findings row.
+
+    The local host is offset 0, method `local`. A remote host gets one
     session running a stamp loop, asked for ten stamps; offset is the remote
     stamp minus the local midpoint of the smallest-RTT round trip,
     uncertainty half that RTT. A `warning` key is added when |offset| +
     uncertainty exceeds 1 ms.
+
+    By default the session is `SSH` to `host`, method `ssh`. With `exec`, the
+    user's exec prefix for the host (`[]` = this host), it is that prefix
+    running `<python> -I <agent> stamp-loop`, where `agent` is the sysprof
+    agent's path as the far side sees it; method `exec`, `host` the row's
+    label. Containers share their host's clock: a host's prefix is enough.
     """
+    if exec is not None:
+        if not exec:
+            return _local_row(host)
+        if not agent:
+            raise ValueError("clock_offset(exec=...) needs agent=<the agent's path behind the prefix>")
+        argv = exec_argv(exec, [python, "-I", agent, "stamp-loop"])
+        return _stamp_offset(argv, host or shlex.join(exec), "exec")
     if host in (None, "localhost", socket.gethostname(), socket.getfqdn()):
-        return {"host": host or socket.gethostname(), "offset_us": 0.0,
-                "uncertainty_us": 0.0, "method": "local"}
-    ssh = subprocess.Popen([*SSH, host, shlex.join(["python3", "-uc", _STAMP_LOOP])],
-                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return _local_row(host)
+    return _stamp_offset([*SSH, host, shlex.join(["python3", "-uc", _STAMP_LOOP])], host, "ssh")
+
+
+def _local_row(host) -> dict:
+    return {"host": host or socket.gethostname(), "offset_us": 0.0,
+            "uncertainty_us": 0.0, "method": "local"}
+
+
+def _stamp_offset(argv, host, method) -> dict:
+    session = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
     trips = []
     try:
         for _ in range(10):
             t0 = time.time_ns()
-            ssh.stdin.write(b"\n")
-            ssh.stdin.flush()
-            stamp = ssh.stdout.readline()
+            session.stdin.write(b"\n")
+            session.stdin.flush()
+            stamp = session.stdout.readline()
             trips.append((t0, int(stamp), time.time_ns()))
     except (BrokenPipeError, ValueError):  # the session died; its stderr says why
         pass
-    err = ssh.communicate()[1].decode(errors="replace")
+    err = session.communicate()[1].decode(errors="replace")
     if len(trips) < 10:
-        raise RuntimeError(f"ssh {host} failed: {err.strip()}")
+        raise RuntimeError(f"{method} {host} failed: {err.strip()}")
     t0, remote, t1 = min(trips, key=lambda r: r[2] - r[0])
     row = {"host": host, "offset_us": (remote - (t0 + t1) / 2) / 1000,
-           "uncertainty_us": (t1 - t0) / 2000, "method": "ssh"}
+           "uncertainty_us": (t1 - t0) / 2000, "method": method}
     if abs(row["offset_us"]) + row["uncertainty_us"] > 1000:
         row["warning"] = (f"clock of {host} is off by {row['offset_us']:.0f} us "
                           f"+/- {row['uncertainty_us']:.0f} us, over 1 ms")
@@ -131,6 +205,9 @@ RANK = (int, str)
 INTRUSIONS = [{"kind": {"window", "collection", "download", "install"},
                "start_us": NUM, "end_us": NUM, "what": str}]
 VIEWERS = [{"path": str, "open_with": str}]
+# sysprof also starts servers (launch mode), AIPerf points and, without a memory cap, its analysis.
+SYSPROF_INTRUSIONS = [{"kind": {*INTRUSIONS[0]["kind"], "launch", "load", "uncapped analysis"},
+                       "start_us": NUM, "end_us": NUM, "what": str}]
 
 REQUIRED = {
     "l1": {
@@ -182,6 +259,16 @@ REQUIRED = {
         "intrusions": INTRUSIONS,
         "viewers": VIEWERS,
     },
+    "sysprof": {
+        "run": str,
+        "mode": {"observe", "attach", "launch"},
+        "points": [{"point": str, "status": str, "analysis": str, "card": str, "verdict": str}],
+        # a host whose clock was not taken: null offsets, method 'not measured: <why>'
+        "clock_offsets": [{"host": str, "offset_us": OPT_NUM, "uncertainty_us": OPT_NUM, "method": str}],
+        "intrusions": SYSPROF_INTRUSIONS,
+        "viewers": VIEWERS,
+        "notes": list,
+    },
 }
 
 
@@ -214,12 +301,14 @@ def _check(value, spec, where: str, problems: list) -> None:
 JSON_BLOCK = re.compile(r"^```json[ \t]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
 
 
-def findings_block(path) -> dict:
+def findings_block(path, layers=None) -> dict:
     """The last fenced json block of a findings.md (or of `<run_dir>/findings.md`).
 
-    Checks only that it parses and names a layer of REQUIRED; raises
-    ValueError with one line otherwise, and OSError when the file is unreadable.
+    Checks only that it parses and names one of `layers` (default: every
+    layer of REQUIRED); raises ValueError with one line otherwise, and
+    OSError when the file is unreadable.
     """
+    layers = sorted(REQUIRED if layers is None else layers)
     path = Path(path)
     if path.is_dir():
         path = path / "findings.md"
@@ -231,8 +320,8 @@ def findings_block(path) -> dict:
     except json.JSONDecodeError as e:
         raise ValueError(f"{path}: last json block does not parse: {e}") from None
     layer = block.get("layer") if isinstance(block, dict) else None
-    if not isinstance(layer, str) or layer not in REQUIRED:
-        raise ValueError(f"{path}: layer: expected one of {sorted(REQUIRED)}")
+    if not isinstance(layer, str) or layer not in layers:
+        raise ValueError(f"{path}: layer: expected one of {layers}")
     return block
 
 

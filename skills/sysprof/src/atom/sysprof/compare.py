@@ -10,21 +10,27 @@ label -- with the node's host in its own column) is joined on (section,
 metric, scope). Two traces give a markdown diff ranked by relative change and
 grouped by section, a 'what moved' top 10 and rules that connect the changes;
 more traces give a wide table. Beside the trace: an ``atom.agentx`` module's
-tables when that module exists, and the kit's ``point.json`` summary when the
-trace names a kit run whose point.json is readable (it has numbers no trace
-track carries yet: decode-held prompt, producer computed tokens and hits).
+tables when that module exists, and the engine rows (``atom_metrics_engine``:
+producer computed tokens and prefix hits, batch tokens, queue p90, per-token GPU
+time, pipeline efficiency, Store loads, decode context, generated tokens,
+acceptance, preemptions, P->D p90) read from the trace's engine tracks for a kit
+and a skill run alike. An engine row whose series one trace lacks is 'not
+comparable: <series> absent on A' (a build that gains a metric is no change).
 
-Two traces also get a verdict line (spec-zh P1-8) that splits the tok/s/GPU
+Two traces also get a verdict line that splits the tok/s/GPU
 change into node changed, C changed, load composition changed and a real
 gain / regression. Per-token costs are read at matched composition against
-references (T1 ``stagefit``: producer ms/step over the fit at the run's tok/step
-and ctx/step; T10 ``decode_index``: each decode's step at matched N); the
+references (the stage fit, ``stagefit``: producer ms/step over the fit at the run's tok/step
+and ctx/step; the decode index, ``decode_index``: each decode's step at matched N); the
 noise band is half the wider IQR of the two runs' per-interval ratios. When
 both runs read the same limiting role (``verdict.json`` beside the trace), the
 tok/s/GPU ratio is a product of factors (feed or seats, step fullness, request
 mix, context per token, slow nodes and the rows they pile up, per-token cost)
 and each factor is read as one of those causes; only a role whose host changed
-can read the node. The kit's ``sweep.json`` env diff names the config change.
+can read the node. The config change: each server's launch argv and filtered
+environ (the ``atom.launch`` instants of a skill run), a kit run's sweep env;
+a server without a launch snapshot leaves the config not read, and a kit run
+against a skill run diffs argv only (config sources differ).
 """
 
 from __future__ import annotations
@@ -33,6 +39,7 @@ import json
 import math
 import os
 import re
+import shlex
 import statistics
 from collections import Counter
 from dataclasses import asdict, dataclass, field
@@ -40,19 +47,21 @@ from pathlib import Path
 
 from atom.sysprof.cli import SQL_PKG, _rows, _tp
 
-KIT = "kit point.json (not in the trace)"
+ENGINE = "engine"  # atom_metrics_engine's section
+TOK_GPU = "tok/s/GPU (AIPerf records, InferenceX method)"
 AGENTX = "agentx"
 AGENTX_DETAIL = "agentx (per bucket / band)"
-NORM = "per-token cost at matched composition (T1 / T10)"
-T10_EXCESS = "decode excess ms/step at matched N (T10)"  # a difference near 0: not ranked by ratio (the index row is)
+NORM = "per-token cost at matched composition (stage fit / decode index)"
+T10_EXCESS = "decode excess ms/step at matched N (decode index)"  # a difference near 0: not ranked by ratio (the index row is)
 SECTION_ORDER = (
-    "run", KIT, NORM, "producer", "producer scheduler", "producer PP stage", "P->D transfer", "decode", "router",
-    AGENTX, AGENTX_DETAIL, "Store", "GPU", "GC (engine metrics)", "node", "loops (spans)", "PP stage host (spans)", "head spans",
-    "pd-send (spans)", "other counters", "process CPU", "threads", "threads (kit probe)",
+    "run", ENGINE, NORM, "producer", "producer scheduler", "producer PP stage", "P->D transfer", "decode", "router",
+    AGENTX, AGENTX_DETAIL, "Store", "GPU", "GC (engine metrics)", "GC (spans)", "node", "loops (spans)",
+    "PP stage host (spans)", "head spans", "pd-send (spans)", "other counters", "process CPU", "threads",
+    "threads (kit probe)",
 )
 DETAIL = {"process CPU", "threads", "threads (kit probe)", AGENTX_DETAIL}  # not in 'what moved'
 RESULT = (  # (section, metric, scope): the headline rows
-    ("run", "tok/s/GPU (kit)", "run"), ("run", "req/s (client)", "run"), ("run", "TTFT p50", "run"),
+    ("run", TOK_GPU, "run"), ("run", "req/s (client)", "run"), ("run", "TTFT p50", "run"),
     ("run", "TPOT p90", "run"), ("run", "latency mean", "run"), ("run", "requests in flight (client)", "run"),
     ("run", "prompt cached share (client)", "run"), ("run", "uncached prompt tok/s (client, ~ producer computed)", "run"),
     ("producer", "GPU us/token, busiest stage (engine computed tokens)", "P"),
@@ -61,7 +70,7 @@ RESULT = (  # (section, metric, scope): the headline rows
     ("P->D transfer", "P->D GB/request (decode NIC rx / client req/s)", "run"),
     ("P->D transfer", "decode prefix hit, all decodes (cached / prompt tokens)", "run"),
 )
-_NODE = re.compile(r"^(P|D\d+|N\d+)-(\S+)$")
+_NODE = re.compile(r"^(P|D\d+|S\d+|N\d+|R)-([^/\s]+)(?:/\S+)?$")  # a server key <node>/<server> is its node's
 _ID_COL = re.compile(r"(^|_)(stage|rank|bin|band|bucket|id|node)(_(lo|hi|from|to))?$|^(lo|hi)(_s)?$")  # keys, not metrics
 _RUN_OR_NODE = re.compile(r"^(run|P|D\d+|N\d+)$")
 
@@ -91,7 +100,8 @@ class Run:
     nodes: dict[str, str] = field(default_factory=dict)  # role tag -> host
     rows: dict[tuple[str, str, str], Metric] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
-    norm: dict = field(default_factory=dict)  # T1 / T10 readings, the verdict page's role, the kit's sweep env
+    norm: dict = field(default_factory=dict)  # stage fit / decode index readings, the verdict page's role, launches, a kit's sweep env
+    absent: dict[tuple[str, str, str], tuple[Metric, str]] = field(default_factory=dict)  # engine rows without a series
 
     def add(self, m: Metric) -> None:
         if m.value is None or (isinstance(m.value, float) and not math.isfinite(m.value)):
@@ -106,12 +116,20 @@ class Run:
 
 # -- loading ---------------------------------------------------------------------
 def load(path: str, label: str, kit: bool = True, refs: dict | None = None) -> Run:
+    """A trace's rows; ``kit`` also reads the run dir the trace names (a kit run's sweep env and launch argv)."""
     run = Run(path=path, label=label)
     tp = _tp(path)
     try:
         tp.query("INCLUDE PERFETTO MODULE atom.metrics")
         for r in _rows(tp, "SELECT * FROM atom_metrics"):
             run.add(Metric(**{k: r[k] for k in Metric.__dataclass_fields__}))
+        for r in _rows(tp, "SELECT * FROM atom_metrics_engine"):
+            m = Metric(**{k: r[k] for k in Metric.__dataclass_fields__})
+            if m.value is None:
+                run.absent[m.key] = (m, r["absent"])
+            else:
+                run.add(m)
+        run.norm["launch"] = _launches(tp)
         for r in _rows(
             tp,
             "SELECT a.key, a.display_value FROM slice s JOIN args a USING (arg_set_id) "
@@ -125,13 +143,63 @@ def load(path: str, label: str, kit: bool = True, refs: dict | None = None) -> R
         for m in _agentx(tp, run.notes):
             run.add(m)
         _normalized(tp, run, refs or {})
+        run.norm["send_spans"] = _send_spans(tp)
     finally:
         tp.close()
     _side_files(run, kit)
-    if kit:
-        for m in _kit_point(run):
-            run.add(m)
+    run.norm["send_mode"] = _send_mode(run)
     return run
+
+
+SEND_PROCESS_ON = ("1", "true", "yes", "on")
+
+
+def _send_spans(tp) -> tuple[str | None, str]:
+    """The send mode the spans show: pd-send processes (a send subprocess) or pd.xfer on a runner."""
+    r = _rows(tp, "SELECT (SELECT count(*) FROM process p JOIN args a ON a.arg_set_id = p.arg_set_id "
+                  "WHERE a.key GLOB 'chrome.process_label*' AND a.display_value = 'role=pd_send') AS sp, "
+                  "(SELECT count(*) FROM slice WHERE name = 'pd.xfer') AS xfer")[0]
+    if r["sp"]:
+        return "send process", "pd-send processes in the spans"
+    return ("runner", "pd.xfer spans on a runner, no pd-send process") if r["xfer"] else (None, "")
+
+
+def _send_mode(run: Run) -> tuple[str | None, str]:
+    """How the producer sends P->D, (mode, source): 'send process' (ATOM_PD_SEND_PROCESS on) or 'runner' (its send
+    workers, ATOM's default): the prefill server's launch env, a kit run's sweep env, else the spans; None unknown."""
+    for d in (run.norm.get("launch") or {}).values():
+        snap = _snapshot(d) if d.get("kind") == "server" and d.get("role") == "prefill" else None
+        if snap is not None:
+            x = snap[1].get("ATOM_PD_SEND_PROCESS")
+            return ("send process" if str(x).lower() in SEND_PROCESS_ON else "runner",
+                    f"{d['name']} launch env ATOM_PD_SEND_PROCESS={'unset (the default 0)' if x is None else x}")
+    env = run.norm.get("env") or {}
+    if "ATOM_PD_SEND_PROCESS" in env:
+        x = env["ATOM_PD_SEND_PROCESS"]
+        return "send process" if str(x).lower() in SEND_PROCESS_ON else "runner", f"sweep env ATOM_PD_SEND_PROCESS={x}"
+    return run.norm.get("send_spans") or (None, "")
+
+
+_SEND_PHASE = re.compile(r"pd-send .*(queue|lookup|write|notify|in service)|pd0?_(queue|write|util)|pdsend_\w+\.(queue|write|util)")
+
+
+def _send_modes_differ(a: Run, b: Run) -> str:
+    """'' unless both runs' send modes are known and differ; else the reason their pd-send phases are not compared:
+    a send process and a runner's send workers split queue / lookup / write differently."""
+    (ma, sa), (mb, sb) = a.norm.get("send_mode") or (None, ""), b.norm.get("send_mode") or (None, "")
+    if not ma or not mb or ma == mb:
+        return ""
+    return (f"send modes differ (A {ma}: {sa}; B {mb}: {sb}): queue, lookup and write are not the same phases across "
+            "send modes")
+
+
+def _launches(tp) -> dict[str, dict]:
+    """The trace's atom.launch instants (a skill run's servers, router and services): name -> its args."""
+    out: dict[str, dict] = {}
+    for r in _rows(tp, "SELECT s.id, a.key, a.display_value FROM slice s JOIN args a USING (arg_set_id) "
+                       "WHERE s.name = 'atom.launch'"):
+        out.setdefault(r["id"], {})[r["key"].removeprefix("debug.")] = r["display_value"]
+    return {d["name"]: d for d in out.values() if d.get("name")}
 
 
 _WORSE = ("wait", "gap", "latency", "ttft", "tpot", "queue", "held", "gate", "starved", "relocate", "gb_per_req",
@@ -215,66 +283,6 @@ def _agentx(tp, notes: list[str]) -> list[Metric]:
     return out
 
 
-_KIT_ROWS = (  # point.json path -> (metric, unit, kind, better): only numbers no trace track carries
-    ("infx.errors", "errors", "requests", "count", -1),
-    ("producer.computed_tok_s", "producer computed tok/s", "tok/s", "rate", 0),
-    ("producer.hit_hbm", "producer prefix hit HBM", "fraction", "share", 1),
-    ("producer.hit_store", "producer prefix hit Store", "fraction", "share", 1),
-    ("producer.measured_us_per_token", "producer GPU us/token (busiest stage, computed tokens)", "us", "time", -1),
-    ("producer.pipeline_eff", "producer pipeline efficiency", "fraction", "share", 1),
-    ("producer.batch_tokens_mean", "producer batch tokens", "tokens", "level", 0),
-    ("producer.queue_s.p90", "producer queue p90 s", "s", "time", -1),
-    ("producer.store_loads.gb_s", "Store loads GB/s", "GB/s", "rate", 0),
-    ("producer.store_loads.retrieve_ms.p90", "Store retrieve p90 ms", "ms", "time", -1),
-    ("producer.store_loads.lost", "Store loads lost", "loads", "count", -1),
-)
-_KIT_DECODE = (  # decode.decode<N>.<path> -> scope D<N>
-    ("decode_held_prompt", "decode-held prompt share", "fraction", "share", 1),
-    ("ctx_per_seq_k", "context per row (K tokens)", "Ktok", "level", 0),
-    ("gen_tok_s", "generated tok/s", "tok/s", "rate", 1),
-    ("accept_len", "acceptance length", "tokens", "level", 1),
-    ("preemptions", "preemptions", "count", "count", -1),
-    ("pd_kv_transfer_s.p90", "P->D transfer p90 s", "s", "time", -1),
-)
-
-
-def _dig(d, path: str):
-    for p in path.split("."):
-        if not isinstance(d, dict) or p not in d:
-            return None
-        d = d[p]
-    return d if isinstance(d, (int, float)) and not isinstance(d, bool) else None
-
-
-def _kit_point(run: Run) -> list[Metric]:
-    r, p = run.meta.get("run"), run.meta.get("point")
-    f = Path(r) / "points" / p / "point.json" if r and p else None
-    if f is None or not f.is_file():
-        run.notes.append("kit point.json: not read (the trace names no readable kit run / point)")
-        return []
-    try:
-        pj = json.loads(f.read_text())
-    except (OSError, ValueError) as e:
-        run.notes.append(f"kit point.json: unreadable ({e})")
-        return []
-    hp = run.nodes.get("P", "")
-    out = [Metric(KIT, m, "P" if path.startswith("producer") else "run", hp if path.startswith("producer") else "",
-                  v, u, k, b, f"point.json {path}")
-           for path, m, u, k, b in _KIT_ROWS if (v := _dig(pj, path)) is not None]
-    for name, d in sorted((pj.get("decode") or {}).items()):
-        m = re.fullmatch(r"decode(\d+)", name)
-        if not m:
-            continue
-        role = f"D{m.group(1)}"
-        out += [Metric(KIT, mt, role, run.nodes.get(role, ""), v, u, k, b, f"point.json decode.{name}.{path}")
-                for path, mt, u, k, b in _KIT_DECODE if (v := _dig(d, path)) is not None]
-    for ev, v in (pj.get("events") or {}).items():
-        if isinstance(v, (int, float)):
-            out.append(Metric(KIT, f"event {ev}", "run", "", v, "count", "count", -1, "point.json events"))
-    run.notes.append(f"kit point.json: {len(out)} rows from {f}")
-    return out
-
-
 # -- comparing -------------------------------------------------------------------
 def _floor(m: Metric) -> float:
     """The smallest absolute change that counts (noise floor) for a metric's kind / unit."""
@@ -286,7 +294,7 @@ def _floor(m: Metric) -> float:
         return 5.0
     if m.unit == "ms/s":
         return 0.5
-    if m.unit == "ms/step":  # T10 excess: the index row carries its relative change
+    if m.unit == "ms/step":  # decode index excess: the index row carries its relative change
         return 1.0
     if m.unit in ("requests", "sends", "transfers", "workers", "rows"):
         return 0.5
@@ -328,13 +336,25 @@ class Row:
     flip: bool
     moved: bool
     score: float
+    note: str = ""  # 'not comparable: <series> absent on A' (an engine row one trace has no series for)
 
 
 def diff(a: Run, b: Run, min_rel: float) -> list[Row]:
     out = []
+    modes = _send_modes_differ(a, b)
     for k in list(a.rows) + [k for k in b.rows if k not in a.rows]:
         ma, mb = a.rows.get(k), b.rows.get(k)
         m = ma or mb
+        if modes and ma and mb and (m.section == "pd-send (spans)" or _SEND_PHASE.search(m.metric)):
+            out.append(Row(m.section, m.metric, m.scope, m.unit, m.kind, m.better, ma.host, mb.host, ma.value, mb.value,
+                           None, False, False, 0.0, f"not comparable: {modes}"))
+            continue
+        gone = (a.absent.get(k), "A") if ma is None else (b.absent.get(k), "B") if mb is None else (None, "")
+        if gone[0]:  # the other trace runs the role but has no series for it: no change to rank
+            out.append(Row(m.section, m.metric, m.scope, m.unit, m.kind, m.better, ma.host if ma else gone[0][0].host,
+                           mb.host if mb else gone[0][0].host, ma.value if ma else None, mb.value if mb else None, None,
+                           False, False, 0.0, f"not comparable: {gone[0][1]} absent on {gone[1]}"))
+            continue
         va, vb = (ma.value if ma else None), (mb.value if mb else None)
         rel, flip, moved, score = None, False, False, 0.0
         if ma and mb:
@@ -366,6 +386,8 @@ def _fmt(v: float | None) -> str:
 
 
 def _change(r: Row) -> str:
+    if r.note:
+        return r.note
     if r.a is None or r.b is None:
         return "only in " + ("B" if r.a is None else "A")
     if r.flip:
@@ -431,7 +453,7 @@ def connections(ix: Index) -> list[str]:
 
 
 def _r_result(ix: Index) -> list[str]:
-    t, q = ix.get("run", "tok/s/GPU (kit)"), ix.get("run", "req/s (client)")
+    t, q = ix.get("run", TOK_GPU), ix.get("run", "req/s (client)")
     pin, pout = ix.get("run", "prompt tok/s (client)"), ix.get("run", "output tok/s (client)")
     if not (t and q and pin and pout) or None in (t.a, t.b, q.a, q.b, pin.a, pin.b, pout.a, pout.b):
         return []
@@ -457,13 +479,13 @@ def _both(r: Row | None) -> bool:
 
 
 def _first(ix: Index, *keys: tuple[str, str, str]) -> Row | None:
-    """The first of several rows for one quantity (trace-native first, kit / client estimates after) in both runs."""
+    """The first of several rows for one quantity (trace-native first, client estimates after) in both runs."""
     return next((r for k in keys if _both(r := ix.get(*k))), None)
 
 
 def _r_producer_token(ix: Index) -> list[str]:
     u = _first(ix, ("producer", "GPU us/token, busiest stage (engine computed tokens)", "P"),
-               (KIT, "producer GPU us/token (busiest stage, computed tokens)", "P"),
+               (ENGINE, "producer GPU us/token, busiest stage (engine computed tokens)", "P"),
                ("producer", "GPU us/token, busiest stage (client uncached tokens)", "P"))
     if not u or _pct(u) is None or abs(u.rel) < 0.02:
         return []
@@ -485,9 +507,13 @@ def _r_producer_token(ix: Index) -> list[str]:
 
 
 def _r_computed(ix: Index) -> list[str]:
-    c = _first(ix, ("producer scheduler", "prefill computed tok/s", "P"), (KIT, "producer computed tok/s", "P"),
+    c = _first(ix, ("producer scheduler", "prefill computed tok/s", "P"), (ENGINE, "producer computed tok/s", "P"),
                ("run", "uncached prompt tok/s (client, ~ producer computed)", "run"))
-    t, per = ix.get("run", "tok/s/GPU (kit)"), ix.get("run", "uncached prompt tokens / request")
+    t, per = ix.get("run", TOK_GPU), ix.get("run", "uncached prompt tokens / request")
+    if per is not None and not _both(per):  # one run's records carry no cached tokens: say so, never a 0 share
+        side = "A" if per.a is None else "B"
+        return [f"Producer work per request: not compared: uncached prompt tokens / request absent on {side} (its AIPerf "
+                "records carry no usage_prompt_cache_read_tokens)."]
     if not (c and _both(t) and _both(per)) or _pct(per) is None or abs(per.rel) < 0.05:
         return []
     hit = ix.get("run", "prompt cached share (client)")
@@ -505,9 +531,25 @@ def _worst(rows: list[Row]) -> Row | None:
     return max(rows, key=lambda r: r.b, default=None)
 
 
+def _unmeasured(ix: Index, key: tuple[str, str, str]) -> str:
+    """'' when both runs have the engine row ``key``; else 'not compared: <series> absent on A / B' (M-PR)."""
+    side = [n for n, run in (("A", ix.a), ("B", ix.b)) if key in run.absent]
+    if not side:
+        return ""
+    return f"not compared: {(ix.a.absent.get(key) or ix.b.absent[key])[1]} absent on {' and '.join(side)} (M-PR)"
+
+
 def _r_handoff(ix: Index) -> list[str]:
+    if modes := _send_modes_differ(ix.a, ix.b):
+        return [f"P->D handoff backlog: pd-send queue vs write not compared: {modes}."]
     q = _worst(ix.scopes("producer PP stage", "pd-send queue ms/send"))
     dfr = ix.get("producer scheduler", "requests_deferred_free", "P")
+    if not q and (why := _unmeasured(ix, (ENGINE, "producer pd-send queue ms/send (worst stage)", "P"))):
+        out = f"P->D handoff backlog: pd-send queue {why}"
+        if _both(dfr):
+            out += f"; finished requests still holding producer KV {ix.ab(dfr)}"
+        held = _unmeasured(ix, (ENGINE, "producer deferred free held, all legs", "P"))
+        return [out + (f"; the deferred-free legs {held}" if held else "") + "."]
     if not q or q.a is None or (q.rel or 0) < 1.0 and not (dfr and (_pct(dfr) or 0) >= 0.5):
         return []
     parts = [f"P->D handoff backlog: pd-send queue {ix.ab(q, 'ms/send')} on {q.scope}"]
@@ -544,9 +586,7 @@ def _r_bytes(ix: Index) -> list[str]:
     if hit:
         parts.append("decode prefix hit " + ", ".join(f"{r.scope} {ix.ab(r)}" for r in hit))
     else:
-        held = [r for r in ix.scopes(KIT, "decode-held prompt share") if _both(r)]
-        if held:
-            parts.append("decode-held prompt (kit) " + ", ".join(f"{r.scope} {ix.ab(r)}" for r in held))
+        parts.append("decode prefix hit not measured in both runs (no decode prompt / prefix-cached token series)")
     kt = ix.get("P->D transfer", "prompt Ktokens/request the decodes did not hold")
     if _both(kt):
         parts.append(f"prompt Ktokens/request the decodes did not hold {ix.ab(kt)}")
@@ -584,11 +624,15 @@ def _top_gate(run: Run) -> tuple[str, float, str] | None:
 
 def _r_gates(ix: Index) -> list[str]:
     ga, gb = _top_gate(ix.a), _top_gate(ix.b)
+    why = _unmeasured(ix, (ENGINE, "producer admission gate closed share (most closed gate, pp_inflight excluded)", "P"))
+    if (not ga or not gb) and why and not (ga or gb):
+        return [f"Admission: gate closed time {why}."]
     if not ga or not gb or (ga[0] == gb[0] and ga[2] == gb[2] and abs(_rel(ga[1], gb[1])) < 0.2):
         return []
     s = f"Admission: the gate that holds most is {ga[0]} ({ga[2]} {_fmt(ga[1])}) in A, {gb[0]} ({gb[2]} {_fmt(gb[1])}) in B"
     if ga[2] != gb[2]:
-        s += f" (one trace has {ga[2] if ga[2] == 'stops/s' else gb[2]} only: its kit did not record gate-closed seconds)"
+        s += (f" (one trace has {ga[2] if ga[2] == 'stops/s' else gb[2]} only: its scrape has no gate-closed seconds, "
+              "atom:prefill_admission_gate_seconds_total)")
     return [s + "."]
 
 
@@ -663,18 +707,18 @@ def _r_pacing(ix: Index) -> list[str]:
     return []
 
 
-# -- noise band (T1 / T10) and attribution (spec-zh P1-8) ------------------------------
-SLOW = 1.03  # T1's P7 and T10's D6: a node more than 3% over the reference reads slow
+# -- noise band (stage fit / decode index) and attribution ------------------------------
+SLOW = 1.03  # the stage fit's P7 and the decode index's D6: a node more than 3% over the reference reads slow
 V1_SHARE = 0.01  # the verdict's V1: a GPU process evicted by the KFD over 1% of the window
 MIN_BAND_N = 10  # intervals each run needs before its IQR makes a band
 EVICTED = ("run", "GPU process KFD evicted share (worst process)", "run")
-_INSTRUMENT = re.compile(r"^(KIT_SYSPROF|SYSPROF_\w*)$")  # sweep env keys that only switch sysprof on
+_INSTRUMENT = re.compile(r"^ATOM_SYSPROF_\w*$")  # env keys that only switch sysprof on
 _REFS = (("stage", "stage_ref", "ATOM_SYSPROF_STAGE_REF"), ("decode", "decode_ref", "ATOM_SYSPROF_DECODE_REF"))
 _MIX = ("uncached prompt tokens / request", "prompt cached share (client)", "ISL mean", "OSL mean")
 
 
 def load_refs(args) -> dict:
-    """T1 / T10 reference JSONs from ATOM_SYSPROF_STAGE_REF / ATOM_SYSPROF_DECODE_REF; args.stage_ref /
+    """stage fit / decode index reference JSONs from ATOM_SYSPROF_STAGE_REF / ATOM_SYSPROF_DECODE_REF; args.stage_ref /
     args.decode_ref win when the parser defines them (compare's does not yet)."""
     out = {}
     for key, attr, env in _REFS:
@@ -685,7 +729,7 @@ def load_refs(args) -> dict:
 
 
 def _quart(xs: list[float]) -> dict:
-    """Median, quartiles ('inclusive', as stage_fit.py) and half the IQR relative to the median."""
+    """Median, quartiles ('inclusive', as atom.stagefit's ratios) and half the IQR relative to the median."""
     if len(xs) < 2:
         return {}
     q25, med, q75 = statistics.quantiles(xs, n=4, method="inclusive")
@@ -697,7 +741,7 @@ def _fit_ms(f: dict, tok: float, ctx: float) -> float:
 
 
 def _normalized(tp, run: Run, refs: dict) -> None:
-    """T1 / T10 against their references, each with its per-interval ratios' quartiles (the noise band)."""
+    """stage fit / decode index against their references, each with its per-interval ratios' quartiles (the noise band)."""
     from perfetto.trace_processor import TraceProcessorException
 
     for key, fn in (("stage", _producer_norm), ("decode", _decode_norm)):
@@ -705,7 +749,7 @@ def _normalized(tp, run: Run, refs: dict) -> None:
             run.norm.setdefault("refs", {})[key] = refs.get(f"{key}_path")
             own = (Path(str(run.meta.get("run") or "")).name, run.meta.get("point"))
             if own in {(Path(s["run"]).name, s["point"]) for s in refs[key].get("runs") or refs[key].get("sources") or []}:
-                run.norm.setdefault("in_sample", []).append("T1" if key == "stage" else "T10")
+                run.norm.setdefault("in_sample", []).append("stage fit" if key == "stage" else "decode index")
             try:
                 fn(tp, run, refs[key])
             except (TraceProcessorException, KeyError, ValueError, ZeroDivisionError, statistics.StatisticsError) as e:
@@ -718,7 +762,7 @@ def _producer_norm(tp, run: Run, ref: dict) -> None:
     r = stagefit.ratio(tp, ref)
     if r["skipped"]:
         run.norm["producer"] = {"skipped": r["skipped"]}
-        run.notes.append(f"T1 per-token ratio: skipped ({r['skipped']})")
+        run.notes.append(f"stage fit per-token ratio: skipped ({r['skipped']})")
         return
     f, b, host = ref["fit"]["binding"], r["binding"], run.nodes.get("P", "")
     ivs = [x for x in stagefit.intervals(tp) if x["ctx_step"] is not None]
@@ -729,10 +773,10 @@ def _producer_norm(tp, run: Run, ref: dict) -> None:
         "host": host, "t1": t1, "t1_stages": b["stages"], "busiest": busiest, "tok_step": r["tok_step"],
         "ctx_step": r["ctx_step"], "fit": f, "fit_us_per_tok": 1e3 * _fit_ms(f, r["tok_step"], r["ctx_step"]) / r["tok_step"],
     }
-    for name, x in ((f"T1 binding stages {b['stages']}", t1), ("busiest stage", busiest)):
-        run.add(Metric(NORM, f"producer ms/step over the T1 fit at its composition ({name}, median of 30 s intervals)",
+    for name, x in ((f"stage fit binding stages {b['stages']}", t1), ("busiest stage", busiest)):
+        run.add(Metric(NORM, f"producer ms/step over the stage fit at its composition ({name}, median of 30 s intervals)",
                        "P", host, x.get("ratio"), "x ref", "level", -1, "atom.stagefit"))
-    run.add(Metric(NORM, "producer us/token the T1 fit gives this composition (tok/step, ctx/step)", "P", host,
+    run.add(Metric(NORM, "producer us/token the stage fit gives this composition (tok/step, ctx/step)", "P", host,
                    p["fit_us_per_tok"], "us", "time", 0, "atom.stagefit"))
 
 
@@ -750,7 +794,7 @@ def _decode_norm(tp, run: Run, ref: dict) -> None:
         m = _NODE.match(x["node"])
         why = decode_index.config_diff(ref, decode_index.decode_config(run.meta.get("run"), x["node"]))
         if why:
-            run.notes.append(f"T10 {x['node']}: not compared with the reference: {why}")
+            run.notes.append(f"decode index {x['node']}: not compared with the reference: {why}")
         if not m or why:
             continue
         # each 10 s interval over the reference at its own N, in the cells the index matched
@@ -759,7 +803,7 @@ def _decode_norm(tp, run: Run, ref: dict) -> None:
         q = _quart(per)
         out[m.group(1)] = {"host": m.group(2), "excess_ms": x["excess_ms"], "matched_share": x["matched_share"],
                            "q": {"ratio": x["index"]} | ({k: q[k] for k in ("q25", "q75", "n", "half")} if q else {})}
-        run.add(Metric(NORM, "decode step at matched N over the pooled reference (T10 index)", m.group(1), m.group(2),
+        run.add(Metric(NORM, "decode step at matched N over the pooled reference (decode index)", m.group(1), m.group(2),
                        x["index"], "x ref", "level", -1, "decode_index"))
         run.add(Metric(NORM, T10_EXCESS, m.group(1), m.group(2), x["excess_ms"], "ms/step",
                        "time", -1, "decode_index"))
@@ -808,16 +852,106 @@ def _env_change(k: str, va, vb) -> str:
     return f"{k} {sa or '-'} -> {sb or '-'}"
 
 
-def _env_diff(a: Run, b: Run) -> tuple[list[str] | None, list[str]]:
-    """(engine config differences, instrumentation-only differences); config None = a sweep env not read."""
-    ea, eb = a.norm.get("env"), b.norm.get("env")
-    if ea is None or eb is None:
-        return None, []
+def _env_items(ea: dict, eb: dict, pre: str = "") -> tuple[list[str], list[str]]:
+    """(config, instrumentation-only) differences of two env maps; absent and '' alike."""
     cfg, inst = [], []
     for k in sorted(set(ea) | set(eb)):
-        if ea.get(k, "") != eb.get(k, ""):  # absent and '' alike
-            (inst if _INSTRUMENT.match(k) else cfg).append(_env_change(k, ea.get(k), eb.get(k))[:160])
+        if ea.get(k, "") != eb.get(k, ""):
+            (inst if _INSTRUMENT.match(k) else cfg).append(pre + _env_change(k, ea.get(k), eb.get(k))[:160])
     return cfg, inst
+
+
+def _argv_map(argv: list[str]) -> dict[str, str]:
+    """A command line as {flag: value}: '--x=y' and '--x y' alike, a flag alone 'on', positionals 'argv[i]'."""
+    def flag(x: str) -> bool:
+        return x.startswith("-") and not re.fullmatch(r"-[\d.]+", x)
+
+    out, pos, i = {}, 0, 0
+    while i < len(argv):
+        a = argv[i]
+        if flag(a):
+            k, eq, v = a.partition("=")
+            if not eq and i + 1 < len(argv) and not flag(argv[i + 1]):
+                v, i = argv[i + 1], i + 1
+            out[k] = v if eq or v else "on"
+        else:
+            out[f"argv[{pos}]"], pos = a, pos + 1
+        i += 1
+    return out
+
+
+def _snapshot(d: dict) -> tuple[list[str], dict] | None:
+    """An atom.launch instant's (argv, env); None when it carries no snapshot (config not read)."""
+    if "argv" not in d:
+        return None
+    try:
+        return shlex.split(d.get("argv") or ""), json.loads(d.get("env") or "{}")
+    except ValueError:
+        return None
+
+
+def _kit_argv(run: Run) -> dict[str, list[str]]:
+    """A kit run's servers' argv (prefill / decode<i>, the run dir's ARGS lines) through its RunSource; {} when the
+    trace names no readable kit run."""
+    from atom.sysprof.runsrc import KitRun
+
+    r = str(run.meta.get("run") or "")
+    if not r or not KitRun.detect(r):
+        return {}
+    src = KitRun(r)
+    names = ["prefill"] + [f"decode{i}" for i in range(int(src.sweep().get("n_decode", 0)))]
+    return {n: s["argv"] for n in names if (s := src.launch(n)) and s.get("argv")}
+
+
+def _skill_aliases(run: Run) -> dict[str, str]:
+    """A skill run's launch names by the kit's server names: prefill, decode<i> (decode servers in name order)."""
+    srv = [d for d in run.norm.get("launch", {}).values() if d.get("kind") == "server"]
+    out = {d["name"]: d["name"] for d in srv if d.get("role") == "prefill"}
+    pre = next(iter(out), None)
+    out = {"prefill": pre} if pre else {}
+    for i, d in enumerate(sorted((d for d in srv if d.get("role") == "decode"), key=lambda d: d["name"])):
+        out[f"decode{i}"] = d["name"]
+    return out
+
+
+def _config_diff(a: Run, b: Run) -> tuple[list[str] | None, list[str], list[str]]:
+    """(config differences, instrumentation-only differences, notes). Config None = not read: a server without a launch
+    snapshot, no sweep env, or a kit run against a skill run (env not attributed, argv still diffed in the notes)."""
+    ka, kb = (r.meta.get("run_schema") != "skill" for r in (a, b))
+    if ka and kb:  # two kit runs: the sweep env
+        ea, eb = a.norm.get("env"), b.norm.get("env")
+        if ea is None or eb is None:
+            return None, [], []
+        cfg, inst = _env_items(ea, eb)
+        return cfg, inst, []
+    if ka != kb:  # a kit run's env against a launch snapshot: argv only, by server alias
+        kit, skill = (a, b) if ka else (b, a)
+        kargv, alias = _kit_argv(kit), _skill_aliases(skill)
+        notes = ["config sources differ (kit env vs launch snapshot): env diff not attributed"]
+        for k in sorted(set(kargv) & set(alias)):
+            snap = _snapshot(skill.norm["launch"][alias[k]])
+            if snap is None:
+                continue
+            ma, mb = (_argv_map(kargv[k]), _argv_map(snap[0])) if ka else (_argv_map(snap[0]), _argv_map(kargv[k]))
+            notes += _env_items(ma, mb, f"{k} argv: ")[0]
+        return None, [], notes
+    la, lb = a.norm.get("launch") or {}, b.norm.get("launch") or {}
+    if not la or not lb:
+        return None, [], [f"config not read: no atom.launch instant in {' and '.join(n for n, x in (('A', la), ('B', lb)) if not x)}"]
+    cfg, inst, unread = [], [], []
+    for name in sorted(set(la) | set(lb)):
+        if name not in la or name not in lb:
+            cfg.append(f"{name}: only in {'B' if name not in la else 'A'}")
+            continue
+        sa, sb = _snapshot(la[name]), _snapshot(lb[name])
+        if sa is None or sb is None:
+            unread.append(f"config not read: no launch snapshot for {name}")
+            continue
+        c1 = _env_items(_argv_map(sa[0]), _argv_map(sb[0]), f"{name} argv: ")[0]
+        c2, i2 = _env_items(sa[1], sb[1], f"{name} env: ")
+        cfg += c1 + c2
+        inst += i2
+    return (None if unread else cfg), inst, unread + ([f"read config differences: {'; '.join(cfg)}"] if unread and cfg else [])
 
 
 @dataclass
@@ -849,7 +983,7 @@ class Band:
 
 
 def _slow_decodes_of(run: Run) -> set[str]:
-    """Decode nodes over SLOW; none when every decode of the run reads slow (the build, not a node: T10's doc)."""
+    """Decode nodes over SLOW; none when every decode of the run reads slow (the build, not a node: decode_index's doc)."""
     d = run.norm.get("decode") or {}
     slow = {s for s, x in d.items() if x["q"]["ratio"] > SLOW}
     return set() if len(d) > 1 and slow == set(d) else slow
@@ -879,13 +1013,13 @@ def _bands(a: Run, b: Run, cfg: list[str] | None, notes: list[str]) -> list[Band
     pa, pb = a.norm.get("producer") or {}, b.norm.get("producer") or {}
     if pa.get("t1") and pb.get("t1"):
         ea, eb = a.norm.get("env"), b.norm.get("env")
-        # T1's binding stages pace the pipeline only under one PP partition; the trace does not carry it
+        # the stage fit's binding stages pace the pipeline only under one PP partition; the trace does not carry it
         unread = ea is None or eb is None
         split = unread or ea.get("PP_PARTITION") != eb.get("PP_PARTITION")
         k = "busiest" if split else "t1"
-        what = ("T1 fit, busiest stage, median of 30 s intervals: the PP partition "
+        what = ("stage fit, busiest stage, median of 30 s intervals: the PP partition "
                 + ("was not read (no sweep env)" if unread else "changed") if split
-                else f"T1, binding stages {pa['t1_stages']}, median of 30 s intervals")
+                else f"stage fit, binding stages {pa['t1_stages']}, median of 30 s intervals")
         if pa[k] and pb[k]:
             out.append(Band("producer", "P", what, pa[k], pb[k], pa["host"], pb["host"], pa[k]["ratio"] > SLOW,
                             pb[k]["ratio"] > SLOW))
@@ -893,7 +1027,7 @@ def _bands(a: Run, b: Run, cfg: list[str] | None, notes: list[str]) -> list[Band
     sa, sb = _slow_decodes_of(a), _slow_decodes_of(b)
     for s in sorted(set(da) & set(db)):
         if "half" in da[s]["q"] and "half" in db[s]["q"]:
-            out.append(Band("decode", s, "T10 index (step-weighted); IQR of its 10 s intervals at matched N 64-128",
+            out.append(Band("decode", s, "decode index (step-weighted); IQR of its 10 s intervals at matched N 64-128",
                             da[s]["q"], db[s]["q"], da[s]["host"], db[s]["host"], s in sa, s in sb))
     keep = []
     for x in out:
@@ -931,10 +1065,10 @@ def _producer_factors(ix: Index, band: Band | None) -> list[tuple[str, str, floa
     ua, ux, ub = _us_split(a, b)
     return [
         ("load", "busiest-stage compute share (feed, gates)", f.b / f.a),
-        ("load", "tokens per step (step fullness: the T1 fit's fixed cost a over more tokens)", ua / ux),
+        ("load", "tokens per step (step fullness: the stage fit's fixed cost a over more tokens)", ua / ux),
         ("composition", f"tokens per computed prompt token (cached share, output; computed = {c.metric})",
          ((pin.b + pout.b) / c.b) / ((pin.a + pout.a) / c.a)),
-        ("composition", "context per token (the T1 fit's c x ctx/tok at B's tok/step)", ux / ub),
+        ("composition", "context per token (the stage fit's c x ctx/tok at B's tok/step)", ux / ub),
         ("node:producer", "slow producer node on a new host (its whole ratio over 1.03)", na / nb),
         ("cost:producer", f"producer per-token cost at matched composition ({band.measure.split(':')[0]})",
          (band.a["ratio"] / na) / (band.b["ratio"] / nb)),
@@ -942,7 +1076,7 @@ def _producer_factors(ix: Index, band: Band | None) -> list[tuple[str, str, floa
 
 
 def _us_split(pa: dict, pb: dict) -> tuple[float, float, float]:
-    """The T1 fit's ms/token at A's tok/step and ctx/token, at B's tok/step with A's ctx/token, and at B's."""
+    """The stage fit's ms/token at A's tok/step and ctx/token, at B's tok/step with A's ctx/token, and at B's."""
     def per_tok(tok: float, ctx_per_tok: float) -> float:
         return _fit_ms(pa["fit"], tok, ctx_per_tok * tok) / tok
 
@@ -952,7 +1086,7 @@ def _us_split(pa: dict, pb: dict) -> tuple[float, float, float]:
 
 
 def _rows_per_ms(n: float, w: float, excess: float, beta: float, ref: bool, cf_n: float | None) -> float:
-    """A decode's rows / step: as run, at its reference step (wall - T10 excess), or there at N = cf_n (beta ms/row)."""
+    """A decode's rows / step: as run, at its reference step (wall - decode index excess), or there at N = cf_n (beta ms/row)."""
     if not ref:
         return n / w
     m = n if cf_n is None else cf_n
@@ -961,7 +1095,7 @@ def _rows_per_ms(n: float, w: float, excess: float, beta: float, ref: bool, cf_n
 
 def _decode_factors(ix: Index, notes: list[str]) -> list[tuple[str, str, float]] | None:
     """tok/s/GPU x GPUs = sum(N / step) x output tokens per row-step x tokens per output token, when decode limits.
-    A slow node at its reference step is its wall minus its T10 excess (verdict.py's D6, s7-vs-1e.md), then at the
+    A slow node at its reference step is its wall minus its decode index excess (verdict.py's D6), then at the
     mean N of the run's other decodes (the rows it piled up); a slow role on a new host is the node's."""
     moved = {s for s in set(ix.a.nodes) & set(ix.b.nodes) if ix.a.nodes[s] != ix.b.nodes[s]}
     sums, groups, held = [], [set(), set()], False
@@ -992,13 +1126,13 @@ def _decode_factors(ix: Index, notes: list[str]) -> list[tuple[str, str, float]]
         notes.append("a run's only decode reads slow: no other decode sets the rows it would hold, so they are taken as run")
     out = []
     if groups[0]:
-        out += [("node", "slow decode node on a new host (T10 index over 1.03, at its reference step)", step(0)),
+        out += [("node", "slow decode node on a new host (decode index over 1.03, at its reference step)", step(0)),
                 ("node", "slow node's extra rows (its N at the mean of the run's other decodes)", step(1))]
     if groups[1]:
         out += [("same slow node", "same slow node (same host in both runs, at its reference step)", step(2)),
                 ("same slow node", "same slow node's extra rows (its N at the mean of the run's other decodes)", step(3))]
     return out + [
-        ("cost:decode", "other decodes' step (at the reference: T10 excess)", step(4)),
+        ("cost:decode", "other decodes' step (at the reference: decode index excess)", step(4)),
         ("load+node" if held else "load", "decode rows/s with every node at the reference (seats in use x step)", B[5] / A[5]),
         ("composition", "output tokens per decode row-step (acceptance: output tok/s over sum N / step, a residual)",
          (pout.b / B[0]) / (pout.a / A[0])),
@@ -1011,7 +1145,7 @@ def _pc(x: float) -> str:
 
 
 def _node_txt(x: Band, role: str) -> str:
-    return (f"{'T1' if x.role == 'producer' else 'T10'} {x.a['ratio']:.3f} -> {x.b['ratio']:.3f}"
+    return (f"{'stage fit' if x.role == 'producer' else 'decode index'} {x.a['ratio']:.3f} -> {x.b['ratio']:.3f}"
             + (f", slow in {'both' if x.slow_a and x.slow_b else 'A' if x.slow_a else 'B'}" if x.slow_a or x.slow_b else "")
             + (", off the limiting role" if role and x.role != role else ""))
 
@@ -1023,7 +1157,7 @@ def _node_part(a: Run, b: Run, bands: list[Band], role: str, eff: dict, band_t: 
     da, db = a.norm.get("decode") or {}, b.norm.get("decode") or {}
     no_band = [r for r in moved if r not in bs and r in (_slow_decodes_of(a) | _slow_decodes_of(b)) and r in da and r in db]
     hit = ([f"{x.scope} {_host(x.host_a, x.host_b)} ({_node_txt(x, role)})" for x in bands if x.reads == "node changed"]
-           + [f"{r} {a.nodes[r]} -> {b.nodes[r]} (T10 {da[r]['q']['ratio']:.3f} -> {db[r]['q']['ratio']:.3f}, no band)"
+           + [f"{r} {a.nodes[r]} -> {b.nodes[r]} (decode index {da[r]['q']['ratio']:.3f} -> {db[r]['q']['ratio']:.3f}, no band)"
               for r in no_band])
     segs = (
         ("past the band, read otherwise", [
@@ -1033,7 +1167,7 @@ def _node_part(a: Run, b: Run, bands: list[Band], role: str, eff: dict, band_t: 
                                                                     else "") for r in moved if r in bs and not bs[r].beyond]),
         ("slow on an unchanged host (read with the run's cost)", [f"{x.scope} {x.host_a} ({_node_txt(x, role)})" for x in bands
                                                                  if x.host_a == x.host_b and (x.slow_a or x.slow_b)]),
-        ("speed not measured (no T1 / T10 band)", [f"{r} {a.nodes[r]} -> {b.nodes[r]}" for r in moved
+        ("speed not measured (no stage fit / decode index band)", [f"{r} {a.nodes[r]} -> {b.nodes[r]}" for r in moved
                                                    if r not in bs and r not in no_band]),
     )
     tail = "; ".join(f"{k}: {', '.join(v)}" for k, v in segs if v)
@@ -1049,15 +1183,15 @@ def _node_part(a: Run, b: Run, bands: list[Band], role: str, eff: dict, band_t: 
 def attribution(ix: Index, min_rel: float) -> dict:
     """The verdict line: the tok/s/GPU change split into node changed, C changed, load composition and real."""
     a, b = ix.a, ix.b
-    t = ix.get("run", "tok/s/GPU (kit)")
-    cfg, inst = _env_diff(a, b)
-    notes: list[str] = []
+    t = ix.get("run", TOK_GPU)
+    cfg, inst, cnotes = _config_diff(a, b)
+    notes: list[str] = list(cnotes)
     bands = _bands(a, b, cfg, notes)
     role = _role(a) if _role(a) == _role(b) else ""
     by_role = {r: max((x.band for x in bands if x.role == r), default=None) for r in ("producer", "decode")}
     band_t = by_role.get(role) or max((v for v in by_role.values() if v), default=None)
     band_src = (f"the {role}'s band (the limiting role of both runs)" if by_role.get(role) else
-                "the wider of the producer and decode bands" if band_t else "--min-rel (no T1 / T10 on both runs)")
+                "the wider of the producer and decode bands" if band_t else "--min-rel (no stage fit / decode index on both runs)")
     band_t = band_t or min_rel
     ca, cb = str(a.meta.get("conc") or ""), str(b.meta.get("conc") or "")
     c_changed = bool(ca and cb and ca != cb)
@@ -1102,7 +1236,7 @@ def attribution(ix: Index, min_rel: float) -> dict:
     what: dict[str, list[str]] = {}
     if factors and t and _both(t):
         rest = (t.b / t.a) / math.prod(e for _, _, e in factors)
-        factors.append(("load", "rest (kit tok/s/GPU vs client tokens; producer: window means vs interval medians)", rest))
+        factors.append(("load", "rest (tok/s/GPU vs client tokens; producer: window means vs interval medians)", rest))
         for cls, name, e in factors:
             tag = tags[cls]
             out["factors"].append({"factor": name, "class": cls, "reads": tag, "effect": e - 1})
@@ -1110,7 +1244,10 @@ def attribution(ix: Index, min_rel: float) -> dict:
             if abs(e - 1) > band_t / 2:
                 what.setdefault(tag, []).append(f"{name.split(' (')[0]} {_pc(e - 1)}")
     elif factors is None:
-        why = (f"the {role} factors need its per-token cost (a T1 / T10 band of >= {MIN_BAND_N} intervals) and its rows"
+        lack = _unmeasured(ix, (ENGINE, "producer GPU us/token, busiest stage (engine computed tokens)", "P"))
+        why = (f"the producer factors are {lack.replace('absent on', 'absent on run')} (pp-stage)" if role == "producer"
+               and lack else
+               f"the {role} factors need its per-token cost (a stage fit / decode index band of >= {MIN_BAND_N} intervals) and its rows"
                " in both runs" if role in ("producer", "decode") else f"no factor split for limiting role {role}" if role
                else f"limiting role A {_role(a) or '?'}, B {_role(b) or '?'} (verdict.json beside each trace)")
         notes.append(f"tok/s/GPU not split into factors: {why}")
@@ -1153,7 +1290,7 @@ def attribution(ix: Index, min_rel: float) -> dict:
         if abs(dt) <= band_t:
             parts.append(("within noise", "within noise"))
         elif not (c_changed or topo_changed) and not factors and not bands:
-            parts.append(("not attributed", f"tok/s/GPU {_pc(dt)} past the band, not attributed (no T1 / T10 band)"))
+            parts.append(("not attributed", f"tok/s/GPU {_pc(dt)} past the band, not attributed (no stage fit / decode index band)"))
         elif not (c_changed or topo_changed):
             parts.append(("unexplained", f"tok/s/GPU {_pc(dt)} past the band with no factor past it"))
     if not parts:
@@ -1168,9 +1305,9 @@ def attribution(ix: Index, min_rel: float) -> dict:
 
 def _attribution_md(v: dict) -> list[str]:
     L = ["", "## noise band and attribution", "",
-         ("Noise band: half the wider interquartile range of the two runs' per-interval ratios (T1: 30 s producer intervals"
-          " over the reference fit at their tok/step and ctx/step; T10: 10 s decode intervals at matched N 64-128), each run"
-          f" with >= {MIN_BAND_N} intervals. Ratio: the producer's median interval, the decode's T10 index (step-weighted). "
+         ("Noise band: half the wider interquartile range of the two runs' per-interval ratios (stage fit: 30 s producer intervals"
+          " over the reference fit at their tok/step and ctx/step; decode index: 10 s decode intervals at matched N 64-128), each run"
+          f" with >= {MIN_BAND_N} intervals. Ratio: the producer's median interval, the decode's index (step-weighted). "
           f"tok/s/GPU band ±{v['band_tok_s']:.1%}: {v['band_source']}. Limiting role (verdict.json): A "
           f"{v['role']['a'] or 'not read'}, B {v['role']['b'] or 'not read'}."), ""]
     if v["bands"]:
@@ -1182,15 +1319,16 @@ def _attribution_md(v: dict) -> list[str]:
             L.append(f"| {x['role']} | {x['scope']} | {_host(x['host_a'], x['host_b'])} | {x['measure']} | {q(x['a'], x['slow_a'])} | "
                      f"{q(x['b'], x['slow_b'])} | {_pc(x['change'])} | ±{x['band']:.1%} | {x['reads']} |")
     else:
-        L.append("(no per-token cost band on both runs: set ATOM_SYSPROF_STAGE_REF / ATOM_SYSPROF_DECODE_REF to the T1 / T10"
+        L.append("(no per-token cost band on both runs: set ATOM_SYSPROF_STAGE_REF / ATOM_SYSPROF_DECODE_REF to the stage fit / decode index"
                  " reference JSONs)")
     if v["factors"]:
         L += ["", "tok/s/GPU B / A as a product of factors (E: window means, a node at its reference step):", "",
               "| factor | class | reads as | effect on tok/s/GPU |", "|---|---|---|---|"]
         L += [f"| {f['factor']} | {f['class']} | {f['reads']} | {_pc(f['effect'])} |" for f in v["factors"]]
     L.append("")
-    L.append("- config (sweep.json env): " + ("not read (no kit run dir, or --no-kit)" if v["config"] is None
-                                               else "; ".join(v["config"]) or "same"))
+    L.append("- config (launch argv and env, a kit run's sweep env): " + (
+        "not read (a server without a launch snapshot, no kit run dir, --no-kit, or a kit run against a skill run)"
+        if v["config"] is None else "; ".join(v["config"]) or "same"))
     if v["instrumentation"]:
         L.append("- instrumentation only (not counted as config): " + "; ".join(v["instrumentation"]))
     L += [f"- {n}" for n in v["notes"]]
@@ -1217,7 +1355,7 @@ def _what_moved(rows: list[Row], n: int = 10) -> list[str]:
     for g in ranked:
         g.sort(key=lambda x: x.score, reverse=True)
         r = g[0]
-        if any(_same(r, x) for x in seen):  # one number under two names (kit / agentx mirrors of a trace row)
+        if any(_same(r, x) for x in seen):  # one number under two names (engine / agentx mirrors of a trace row)
             continue
         seen += g
         if len(out) == n:
@@ -1243,7 +1381,8 @@ def render(a: Run, b: Run, rows: list[Row], min_rel: float, top: int) -> str:
     L = [f"# sysprof compare: {a.label} -> {b.label}", "", f"**{att['headline']}**", ""]
     L += ["| | A: " + a.label + " | B: " + b.label + " |", "|---|---|---|",
           f"| trace | {a.path} | {b.path} |"]
-    for k, name in (("run", "kit run"), ("point", "point"), ("topo", "topology"), ("conc", "concurrency"),
+    for k, name in (("run", "run dir"), ("run_schema", "run kind"), ("point", "point"), ("topo", "topology"),
+                    ("conc", "concurrency"),
                     ("window_utc", "window (UTC)"), ("source", "trace source")):
         if a.meta.get(k) or b.meta.get(k):
             L.append(f"| {name} | {_meta_line(a, k)} | {_meta_line(b, k)} |")
@@ -1274,10 +1413,11 @@ def render(a: Run, b: Run, rows: list[Row], min_rel: float, top: int) -> str:
         both = [r for r in sr if r.a is not None and r.b is not None]
         mv = sorted([r for r in both if r.moved], key=lambda r: (-r.score, -abs((r.b or 0) - (r.a or 0))))
         one = [r for r in sr if (r.a is None) != (r.b is None) and r.moved]
-        if not mv and not one:
+        nc = [r for r in sr if r.note]
+        if not mv and not one and not nc:
             continue
         L += ["", f"## {sec}: {len(mv)} of {len(both)} rows moved"
-              + (f", {len(one)} in one trace only" if one else ""), ""]
+              + (f", {len(one)} in one trace only" if one else "") + (f", {len(nc)} not comparable" if nc else ""), ""]
         if mv:
             L += ["| metric | scope | host | A | B | change | |", "|---|---|---|---|---|---|---|"]
             shown = mv if top <= 0 else mv[:top]
@@ -1291,7 +1431,11 @@ def render(a: Run, b: Run, rows: list[Row], min_rel: float, top: int) -> str:
             if lst:
                 items = [f"{r.metric} · {r.scope} = {_fmt(r.a if side == 'A' else r.b)}" for r in lst[:12]]
                 L.append(f"\nonly in {side}: " + "; ".join(items) + (f"; ... {len(lst) - 12} more" if len(lst) > 12 else ""))
+        if nc:
+            L.append("\n" + "; ".join(f"{r.metric} · {r.scope} = {_fmt(r.a)} -> {_fmt(r.b)}: {r.note}" for r in nc))
     notes = [f"A: {n}" for n in a.notes] + [f"B: {n}" for n in b.notes]
+    if modes := _send_modes_differ(a, b):
+        notes.append(f"pd-send phases not compared: {modes}")
     if notes:
         L += ["", "## notes", ""] + [f"- {n}" for n in notes]
     return "\n".join(L) + "\n"

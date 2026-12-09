@@ -4,8 +4,8 @@
 
 """ATOM sysprof per-node collector .
 
-Standalone, stdlib only: copied into a kit run as `atom_sysprof_collector.py` and
-run inside the server container, so it sees the engine's pid namespace:
+Standalone, stdlib only: copied into the run's runtime dir as `atom_sysprof_collector.py`
+and run inside the server container, so it sees the engine's pid namespace:
 
     docker exec -d <ctr> python3 -I atom_sysprof_collector.py --out <node dir> \\
         --austin <austin bin> --tap <austin_tap.py> [--spans-dir <node dir>/spans] \\
@@ -812,7 +812,7 @@ class Collector:
     def _stop_file_seen(self) -> bool:
         """The stop file, from a listing of its dir. Opening a dir revalidates it on NFS
         (close-to-open), while a bare stat may trust a cached "no such file" for up to
-        acdirmax (60 s) after another client created it (the kit's driver host does)."""
+        acdirmax (60 s) after another client created it (the driver's host does)."""
         d, base = os.path.split(os.path.abspath(self.a.stop_file))
         try:
             return base in os.listdir(d)

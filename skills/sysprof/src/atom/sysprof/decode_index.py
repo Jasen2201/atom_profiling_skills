@@ -4,7 +4,7 @@
 
 """Decode step time by batch N per node, and a decode node speed index.
 
-``bins`` reads ``atom.decode_bins`` (the campaign's N bins per decode node).
+``bins`` reads ``atom.decode_bins`` (N bins per decode node).
 ``peer_index`` compares each decode node's step time with the run's other
 decodes at the same N (within-run peers): it needs at least MIN_PEERS of them,
 since with one peer the pair is symmetric by construction (one reads fast
@@ -36,7 +36,8 @@ from __future__ import annotations
 import json
 import re
 import statistics
-from pathlib import Path
+
+from atom.sysprof.launchfacts import FALLBACK
 
 MIN_N, MAX_N = 64, 128  # cells inside [MIN_N, MAX_N): see the module doc
 MIN_INTERVALS = 3  # 10 s intervals in a cell, node and reference side alike; peers: in the node's matched cells
@@ -51,7 +52,8 @@ CONFIG = (("model", "model"), ("level", "level"), ("graph_mode", "cudagraph-mode
           ("index_cache_dtype", "index-cache-dtype"), ("graph_sizes", "cudagraph-capture-sizes"), ("seats", "max-num-seqs"))
 MATCH = tuple(k for k, _ in CONFIG if k != "seats")  # seats cap N; they do not change the step at a given N
 # ATOM's EngineArgs defaults of the flags the verdict reads: an ARGS line without the flag ran them
-DEFAULTS = {"seats": "512", "graph_sizes": "[1,2,3,4,5,6,7,8,16,32,48,64,128,256,512]"}
+DEFAULTS = {"seats": str(FALLBACK["max_num_seqs"]),
+            "graph_sizes": "[" + ",".join(map(str, FALLBACK["cudagraph_capture_sizes"])) + "]"}
 
 
 def _rows(tp, sql: str) -> list[dict]:
@@ -64,21 +66,42 @@ def _cells(tp, min_intervals: int) -> list[dict]:
 
 
 def decode_config(run: str | None, node: str) -> dict | None:
-    """Decode node D<i>-*'s launch config from the run dir's d<i>/env.txt ARGS line: {key: the flag's value as
-    launched, "on" for a flag without one, DEFAULTS or None when absent} per CONFIG key; None without that line."""
+    """Decode node D<i>-*'s launch config from its launch argv (the run's RunSource: a skill run's launch snapshot of
+    decode<i>, a kit run's d<i>/env.txt ARGS line): {key: the flag's value as launched, "on" for a flag without one,
+    DEFAULTS or None when absent} per CONFIG key; None without the argv."""
+    from atom.sysprof.runsrc import open_run
+
     m = re.match(r"D(\d+)-", node)
     try:
-        text = (Path(run) / f"d{m.group(1)}" / "env.txt").read_text(errors="replace") if run and m else ""
-    except OSError:
+        snap = open_run(run).launch(f"decode{m.group(1)}") if run and m else None
+    except (OSError, ValueError):
         return None
-    args = next((ln for ln in text.splitlines() if ln.startswith("ARGS ")), None)
-    if args is None:
+    if not snap or snap.get("argv") is None:
         return None
+    args = "ARGS " + " ".join(str(x) for x in snap["argv"])
     flags = {}
     for part in re.split(r"\s+--(?=[A-Za-z])", args)[1:]:  # a value runs to the next flag: lists and JSON keep spaces
         name, val = (re.split(r"[ =]", part.strip(), maxsplit=1) + [""])[:2]
         flags[name.replace("_", "-")] = val.strip() or "on"
     return {k: flags.get(f, DEFAULTS.get(k)) for k, f in CONFIG}
+
+
+def config_from_argv(argv: list[str], facts: dict | None = None) -> dict:
+    """decode_config from a launch argv (a skill run's atom.launch): each CONFIG flag as launched, "on" for a flag
+    without a value; seats and graph sizes from ``facts`` (launchfacts.resolve) when the argv lacks them."""
+    flags: dict[str, str] = {}
+    for i, a in enumerate(argv):
+        if not a.startswith("--"):
+            continue
+        name, eq, val = a[2:].partition("=")
+        nxt = argv[i + 1] if i + 1 < len(argv) else None
+        flags[name.replace("_", "-")] = val if eq else nxt if nxt is not None and not nxt.startswith("--") else "on"
+    out = {k: flags.get(f, DEFAULTS.get(k)) for k, f in CONFIG}
+    for k, fact in (("seats", "max_num_seqs"), ("graph_sizes", "cudagraph_capture_sizes")):
+        if dict(CONFIG)[k] not in flags and (facts or {}).get(fact):
+            v = facts[fact]["value"]
+            out[k] = "[" + ",".join(map(str, v)) + "]" if isinstance(v, list) else str(v)
+    return out
 
 
 def _norm(key: str, v):
@@ -119,7 +142,7 @@ def config_diff(ref: dict, cfg: dict | None) -> str:
     if not rc:
         return "the reference records no decode config (an older reference: rebuild it with decode_index.build_reference)"
     if cfg is None:
-        return "the run's decode config is not readable (no ARGS line in its d<i>/env.txt)"
+        return "the run's decode config is not readable (no launch argv of the decode: snapshot or ARGS line)"
     diff = [f"{k} {rc.get(k)} vs the run's {cfg.get(k)}" if len(str(rc.get(k)) + str(cfg.get(k))) < 40 else f"{k} differ"
             for k in MATCH if _norm(k, rc.get(k)) != _norm(k, cfg.get(k))]
     return f"reference config differs ({', '.join(diff)})" if diff else ""

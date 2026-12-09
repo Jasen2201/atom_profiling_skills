@@ -3,15 +3,19 @@
 -- Copyright (c) 2026 ATOM Project Contributors
 --
 -- atom.verdict: the 10 s scrape intervals the verdict page (`python -m
--- atom.sysprof verdict`) classifies, one row per interval, the same way as the
--- campaign's producer / decode ledgers. An interval is (previous scrape, this
+-- atom.sysprof verdict`) classifies, one row per interval, into the producer /
+-- decode ledgers. An interval is (previous scrape, this
 -- scrape] with both ends inside the profiling window; a rate track holds the
 -- interval's mean at its end stamp. Producer: per PP stage F (device compute
--- share), R (device upstream wait share), steps/s; feed: computed tok/s, passes/s,
--- requests waiting at the end, the share of passes under 16,320 new tokens
--- (server.log), and the nearest 'Engine 000' summary (within 6 s, the earlier on
--- a tie) with its closed seconds per gate. Decode: per node steps/s, forward
--- share and forwards/s (TP rank 0), rows / batches per s, running / waiting /
+-- share), R (device upstream wait share), steps/s; feed (the scheduler's own
+-- scrape stamps, so it stands without PP stage metrics): computed tok/s,
+-- passes/s, requests waiting at the end, the share of passes under 16,320 new
+-- tokens (the producer's log), and the nearest gate summary (within 6 s, the
+-- earlier on a tie) with its closed seconds per gate: an 'Engine 000' log line,
+-- else the interval's delta of atom:prefill_admission_gate_seconds_total (the
+-- importer's closed-share track x the interval). An interval with neither is
+-- 'gate unmeasured', never 'gate none'. Decode: per node steps/s, forward share
+-- and forwards/s (TP rank 0), rows / batches per s, running / waiting /
 -- waiting_kv at the end.
 
 INCLUDE PERFETTO MODULE atom.base;
@@ -28,7 +32,8 @@ JOIN process_counter_track t ON c.track_id = t.id
 JOIN process p USING (upid)
 WHERE p.name GLOB '* · *(engine metrics)';
 
--- Producer per stage and interval.
+-- Producer per stage and interval: only intervals with a compute share (a stage the device timer alone names,
+-- busy without its split, is in atom_v_stage_busy_iv).
 CREATE PERFETTO TABLE atom_v_stage_iv(stage LONG, ts LONG, ts_prev LONG, dt DOUBLE, f DOUBLE, r DOUBLE, steps_per_s DOUBLE) AS
 WITH s AS (
   SELECT CAST(substr(role, 10, instr(role, ' (') - 10) AS INT) AS stage, r.*
@@ -41,22 +46,54 @@ SELECT stage, ts, max(ts_prev) AS ts_prev, (ts - max(ts_prev)) / 1e9 AS dt,
   max(iif(track = 'device: compute share', value, NULL)) AS f,
   max(iif(track = 'device: upstream wait share', value, NULL)) AS r,
   max(iif(track = 'steps/s', value, NULL)) AS steps_per_s
-FROM s GROUP BY stage, ts ORDER BY stage, ts;
+FROM s GROUP BY stage, ts HAVING f IS NOT NULL ORDER BY stage, ts;
 
--- 'Engine 000' summaries: closed seconds per gate (0 where absent).
+-- The pp-stage interim (no atom:pp_stage_* series): the device timer's busy share per stage and interval, compute
+-- + upstream wait, an UPPER BOUND of F (r is not measured); readers flag 'F includes upstream wait'.
+CREATE PERFETTO TABLE atom_v_stage_busy_iv(
+  stage LONG, ts LONG, ts_prev LONG, dt DOUBLE, busy_upper DOUBLE, steps_per_s DOUBLE
+) AS
+WITH s AS (
+  SELECT CAST(substr(role, 10, instr(role, ' (') - 10) AS INT) AS stage, r.*
+  FROM _atom_v_raw r, atom_window w
+  WHERE r.role GLOB 'PP stage * (engine metrics)'
+    AND r.track IN ('device: busy share (compute + upstream wait)', 'steps/s')
+    AND r.ts_prev >= w.ts AND r.ts <= w.ts_end
+)
+SELECT stage, ts, max(ts_prev) AS ts_prev, (ts - max(ts_prev)) / 1e9 AS dt,
+  max(iif(track = 'device: busy share (compute + upstream wait)', value, NULL)) AS busy_upper,
+  max(iif(track = 'steps/s', value, NULL)) AS steps_per_s
+FROM s GROUP BY stage, ts HAVING busy_upper IS NOT NULL ORDER BY stage, ts;
+
+-- Gate summaries: closed seconds per gate. 'Engine 000' log lines (0 where a gate is absent); without any,
+-- each scrape interval's delta of the gate-seconds metric (closed share x the interval), stamped at its end.
 CREATE PERFETTO TABLE atom_v_gate_summary(ts LONG, gate STRING, secs DOUBLE) AS
-SELECT ts, substr(track, length('gate closed s per summary gate=') + 1) AS gate, value AS secs
-FROM _atom_v_raw WHERE track GLOB 'gate closed s per summary gate=*';
+WITH lg AS (
+  SELECT ts, substr(track, length('gate closed s per summary gate=') + 1) AS gate, value AS secs
+  FROM _atom_v_raw WHERE track GLOB 'gate closed s per summary gate=*'
+)
+SELECT ts, gate, secs FROM lg
+UNION ALL
+SELECT ts, substr(track, length('admission gate closed share gate=') + 1), value * (ts - ts_prev) / 1e9
+FROM _atom_v_raw
+WHERE role = 'scheduler (engine metrics)' AND track GLOB 'admission gate closed share gate=*' AND ts_prev IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM lg);
 
--- The producer's feed per interval (the intervals of stage 0), the nearest summary, context tok/s,
--- the KV gauges (mean of the interval's two ends) and the kv_blocks gate's closed share.
+-- The producer's feed per interval (the scheduler's own scrape intervals inside the window), the nearest summary,
+-- context tok/s, the KV gauges (mean of the interval's two ends) and the kv_blocks gate's closed share.
 CREATE PERFETTO TABLE atom_v_feed_iv(
   ts LONG, dt DOUBLE, tok_per_s DOUBLE, passes_per_s DOUBLE, waiting_end DOUBLE, small DOUBLE, summary_ts LONG,
   ctx_per_s DOUBLE, kv_held DOUBLE, kv_used DOUBLE, deferred_free DOUBLE, parked_load DOUBLE, kv_closed DOUBLE,
   finished_per_s DOUBLE
 ) AS
-WITH iv AS (SELECT ts, ts_prev, dt FROM atom_v_stage_iv WHERE stage = 0),
-sch AS (SELECT * FROM _atom_v_raw WHERE role = 'scheduler (engine metrics)'),
+WITH sch AS (SELECT * FROM _atom_v_raw WHERE role = 'scheduler (engine metrics)'),
+iv AS (
+  SELECT s.ts, max(s.ts_prev) AS ts_prev, (s.ts - max(s.ts_prev)) / 1e9 AS dt
+  FROM sch s, atom_window w
+  WHERE s.track IN ('prefill computed tok/s', 'prefill passes/s', 'requests finished/s')
+    AND s.ts_prev >= w.ts AND s.ts <= w.ts_end
+  GROUP BY s.ts
+),
 st AS (SELECT DISTINCT ts FROM atom_v_gate_summary),
 near AS (
   SELECT iv.ts, st.ts AS sts,
@@ -86,9 +123,9 @@ SELECT 'token_budget' AS gate, 1 AS ord UNION ALL SELECT 'tier_lookup', 2 UNION 
 UNION ALL SELECT 'kv_blocks', 4 UNION ALL SELECT 'load_parked_cap', 5 UNION ALL SELECT 'max_num_seqs', 6;
 
 -- Per interval: the summary's closed seconds of each ranked gate and of pp_inflight,
--- the dominant ranked gate ('none' when none was closed or no summary is near),
--- and the two segmentations: ledger (§1d: demand / unjoined / floor / gate <g>)
--- and readout §5 (ramp / full / partial / starved; skipped without a summary).
+-- the dominant ranked gate ('none' when none was closed, 'unmeasured' when no summary is near),
+-- and the two segmentations: ledger (demand / unjoined / floor / gate <g>)
+-- and feed (ramp / full / partial / starved; skipped without a summary).
 CREATE PERFETTO TABLE atom_v_feed_seg(
   ts LONG, dt DOUBLE, tok_per_s DOUBLE, passes_per_s DOUBLE, waiting_end DOUBLE, small DOUBLE,
   dominant STRING, dominant_s DOUBLE, pp_inflight_s DOUBLE, seg_ledger STRING, seg_readout STRING,
@@ -112,11 +149,11 @@ x AS (
   FROM atom_v_feed_iv f
 )
 SELECT ts, dt, tok_per_s, passes_per_s, waiting_end, small,
-  coalesce(dom, 'none') AS dominant, dom_s AS dominant_s, ppi AS pp_inflight_s,
+  coalesce(dom, iif(summary_ts IS NULL, 'unmeasured', 'none')) AS dominant, dom_s AS dominant_s, ppi AS pp_inflight_s,
   CASE WHEN waiting_end < 50 THEN 'demand'
        WHEN small IS NULL THEN 'unjoined'
        WHEN small < 0.05 THEN 'floor'
-       ELSE 'gate ' || coalesce(dom, 'none') END AS seg_ledger,
+       ELSE 'gate ' || coalesce(dom, iif(summary_ts IS NULL, 'unmeasured', 'none')) END AS seg_ledger,
   CASE WHEN summary_ts IS NULL THEN NULL
        WHEN waiting_end < 50 THEN 'ramp'
        WHEN small IS NULL THEN NULL
@@ -126,7 +163,7 @@ SELECT ts, dt, tok_per_s, passes_per_s, waiting_end, small,
   ctx_per_s, kv_held, kv_used, deferred_free, parked_load, kv_closed, finished_per_s
 FROM x ORDER BY ts;
 
--- Decode per node and interval.
+-- Decode per server and interval: node = its node tag, or '<node>/<server>' on a node that runs several servers.
 CREATE PERFETTO TABLE atom_v_decode_iv(
   node STRING, ts LONG, dt DOUBLE, steps_per_s DOUBLE, fwd_share DOUBLE, fwds_per_s DOUBLE, rows_per_s DOUBLE,
   batches_per_s DOUBLE, running DOUBLE, waiting DOUBLE, waiting_kv DOUBLE
@@ -146,17 +183,21 @@ SELECT node, ts, (ts - max(iif(track = 'decode steps/s', ts_prev, NULL))) / 1e9 
   max(iif(track = 'requests waiting_kv', value, NULL)) AS waiting_kv
 FROM r GROUP BY node, ts HAVING steps_per_s IS NOT NULL ORDER BY node, ts;
 
--- GPU busy % per node GPU (rocm-smi, 1 Hz), time-weighted over the window. gpu_index is
--- the GPU's rank in PCI order; on the producer it is taken as the PP stage (VRAM by layer
--- count matched it on the campaign's nodes; gpuclk's location_id mapping supersedes it).
+-- GPU busy % per node GPU (1 Hz), time-weighted over the window: each node's own GPUs (on a
+-- host with several nodes, the importer splits them per node; GPUs no node identifies stay on
+-- the host's process and are left out here, M-GPU). gpu_index is the GPU's rank in PCI order
+-- within its node; on the producer it is taken as the PP stage (gpuclk's KFD mapping supersedes it).
 CREATE PERFETTO TABLE atom_v_gpu_busy(node STRING, gpu_index LONG, gpu STRING, busy_pct DOUBLE) AS
 SELECT node,
   CAST(substr(track, 4, instr(track, ' busy') - 4) AS INT) AS gpu_index,
   substr(track, instr(track, '(') + 1, length(track) - instr(track, '(') - 1) AS gpu,
   mean AS busy_pct
-FROM atom_proc_counter_mean WHERE track GLOB 'gpu* busy % (*)' ORDER BY node, gpu_index;
+FROM atom_proc_counter_mean
+WHERE track GLOB 'gpu* busy % (*)' AND role GLOB 'node (*'
+  AND (node GLOB 'P-*' OR node GLOB 'D[0-9]*-*' OR node GLOB 'S[0-9]*-*')
+ORDER BY node, gpu_index;
 
--- Off-decode time of each turn (the campaign's aiperf_phases definition): consecutive
+-- Off-decode time of each turn: consecutive
 -- requests of one session instance (aiperf x_correlation_id, as atom.sessions pairs them;
 -- the conversation when the slices carry no instance) by start time (warm-up included as
 -- the earlier one), the later one a profiling request inside the window: gap = its start -

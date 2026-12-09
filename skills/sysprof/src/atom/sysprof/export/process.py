@@ -4,13 +4,15 @@
 
 """One sysprof process -> its thread tracks, spans, GC, stack samples and thread CPU.
 
-The per-process generalization of ``importers/headbench.py``: spans become
+Per process: spans become
 nested slices on the thread that ran them (the drain file's clock anchors map
 them to epoch), GC collections slices ``gc.gen<N>``, austin samples
 ``stack_sample`` packets on the same threads (a sample inside that thread's GC
 gets a ``<GC>`` leaf, an off-CPU one ``<off-CPU>``, an empty stack
 ``<stack not readable>``), per-thread CPU ticks a ``cpu cores`` counter whose
-value holds over the interval it measured (written only when it changes).
+value holds over the interval it measured (written only when it changes), and the
+schedstat run-queue wait a ``run-queue wait ms/s`` counter per thread and, summed
+over the threads, per process (when the caller names that track).
 
 Every source is read on its own: a cut or unreadable drain file, MOJO or CSV
 (a SIGKILLed teardown, a full disk) costs only what it lost, and each loss is
@@ -56,7 +58,7 @@ S = 1_000_000_000
 CONTAINER_NS = 256  # node index offset of a moved process's pid and tids
 SYNTH_TID0 = 4_100_000  # threads the registry missed, per node (below the kit's virtual pids)
 UNREADABLE = ("<stack not readable>", "")
-_SHORT = ("/site-packages/", "/dist-packages/", "/workspace/ATOM/", "/w/", "/hb/")
+_SHORT = ("/site-packages/", "/dist-packages/", "/workspace/ATOM/")
 _INTERVAL = re.compile(r"^(\d+)(us|ms|s)?$")
 _DUR_MAX = (1 << 63) - 1
 PAIR_ARG = "nonce"  # the arg pd.listen.submit and pd.xfer share (the consumer's write_nonce)
@@ -410,7 +412,8 @@ class SampleSink:
         return self._ss
 
 
-def read_thread_cpu(path: str) -> tuple[int, dict[int, list[tuple[float, int]]], dict[int, str]]:
+def read_thread_cpu(path: str) -> tuple[int, dict[int, list[tuple[float, int, int | None]]], dict[int, str]]:
+    """threads/<key>.csv -> (clk_tck, tid -> [(epoch, ticks, runq_ns or None)], tid -> comm)."""
     clk, rows, comm = 100, defaultdict(list), {}
     f = complete_lines(path)
     first = f.readline()
@@ -421,7 +424,8 @@ def read_thread_cpu(path: str) -> tuple[int, dict[int, list[tuple[float, int]]],
     for r in csv.DictReader(f):
         try:
             tid = int(r["tid"])
-            rows[tid].append((float(r["epoch"]), int(r["ticks"])))
+            rq = r.get("runq_ns")  # empty where the collector read stat, not schedstat
+            rows[tid].append((float(r["epoch"]), int(r["ticks"]), int(rq) if rq else None))
         except (KeyError, TypeError, ValueError):
             continue
         comm[tid] = r.get("comm") or ""
@@ -450,6 +454,32 @@ def read_spans(rec: ProcRec, tag: str, t_range: tuple[int, int], problems: list[
     return d
 
 
+_TARGET_CLASSES = ("absent", "optional", "unused", "unclassified")
+
+
+def span_target_summary(meta: dict) -> dict:
+    """A drain header's targets the hook could not arm, by class: absent = not found in a
+    module the process imported (the catalog does not match this ATOM build), optional = the
+    same for a target flagged "opt" (expected), unused = its module never imported (a path
+    the deployment did not run: expected), unclassified = an older hook's entry without a
+    cause, refused = found but not armable (spans.py's reason). -> {"targets": n, "<class>":
+    count, "<class>_names": "label (module:qualname), ..."}, the trace args of the process's
+    'sysprof.span targets' instant."""
+    out: dict = {"targets": len(meta.get("targets") or []) + int(meta.get("missing_n") or len(meta.get("missing") or []))}
+    names: dict[str, list[str]] = {k: [] for k in (*_TARGET_CLASSES, "refused")}
+    for m in meta.get("missing") or []:
+        why = m.get("why")
+        cls = ("unclassified" if why is None else "unused" if why == "module not imported"
+               else "optional" if m.get("optional") else "absent")
+        names[cls].append(f"{m.get('label')} ({m.get('module')}:{m.get('qualname')})")
+    names["refused"] = [f"{t.get('label')} ({t.get('refused')})" for t in meta.get("targets") or [] if "refused" in t]
+    shed = int(meta.get("missing_n") or 0) - len(meta.get("missing") or [])
+    for cls, ns in names.items():
+        out[cls] = len(ns) + (shed if cls == "unclassified" and shed > 0 else 0)
+        out[f"{cls}_names"] = ", ".join(ns)
+    return out
+
+
 def write_process(
     w: TraceWriter,
     node: NodeCtx,
@@ -461,11 +491,15 @@ def write_process(
     problems: list[Problem],
     reads: ExportReads | None = None,
     tp_notes: TpNotes | None = None,
+    proc_runq: str | None = None,
+    span_targets: dict | None = None,
 ) -> list[str]:
     """Write one process; a source it cannot read adds a Problem and the rest still goes out.
     reads: the export's ExportReads (each file read once for all its ranges). tp_notes:
     the export's TpNotes, which writes the tracepoint notes once every process is in
-    (flows across processes); without, this process's are written here."""
+    (flows across processes); without, this process's are written here. proc_runq: the
+    process counter track that gets its threads' summed run-queue wait (None: none).
+    span_targets: gets span_target_summary of the drain header under trace_pid (once a process)."""
     notes: list[str] = []
     tag = f"{node.tag} pid {rec.pid}"
     t0, t1 = t_range
@@ -485,9 +519,16 @@ def write_process(
                      f"chunks {st.get('chunks_decoded', '?')}/{st.get('chunks_total', '?')}"
                      + (f", unwritten {st['unwritten']} (records never packed when drained)"
                         if st.get("unwritten") else ""))
-        missing = spans["meta"].get("missing") or []
-        if missing:
-            notes.append(f"{tag}: span targets not found: " + ", ".join(m["label"] for m in missing))
+        tg = span_target_summary(spans["meta"])
+        if span_targets is not None:
+            span_targets.setdefault(trace_pid, tg)
+        for cls, what in (("absent", "not found in its imported module (the catalog does not match this ATOM build)"),
+                          ("optional", "not found, flagged opt"), ("unclassified", "missing (an older hook: no cause)"),
+                          ("refused", "refused")):
+            if tg[cls]:
+                notes.append(f"{tag}: span targets {what}: {tg[f'{cls}_names']}")
+        if tg["unused"]:
+            notes.append(f"{tag}: {tg['unused']} span targets in modules this process never imported")
 
     clk, cpu_rows, comm = 100, {}, {}
     if rec.threads_csv:
@@ -583,32 +624,70 @@ def write_process(
             if tp_notes is None:
                 notes.extend(tpn.write(w))
 
-    n_cpu = 0
+    n_cpu = n_rq = 0
+    all_rq: list[tuple[float, float, float]] = []  # every thread's (from, to, run-queue ms/s)
     for tid, rows in sorted(cpu_rows.items()):
         rows.sort()
-        pts = []
-        for (ta, ka), (tb, kb) in itertools.pairwise(rows):
-            if tb > ta and kb >= ka and t0 <= ta * S <= t1:
-                pts.append((ta, tb, round((kb - ka) / clk / (tb - ta), 3)))
-        if not any(v for _a, _b, v in pts):
-            continue  # never on a CPU in range (pd-send's idle native threads): no track
-        tr = w.counter_track(thread_track(tid), "cpu cores", "cores")
-        prev = None
-        for ta, _tb, v in pts:
-            if v != prev:
-                w.counter(tr, int(ta * S), v)
-                prev = v
-        if prev:
-            w.counter(tr, int(pts[-1][1] * S), 0.0)  # the series ends: nothing measured after
-        n_cpu += 1
+        pts, rq = [], []
+        for (ta, ka, qa), (tb, kb, qb) in itertools.pairwise(rows):
+            if tb > ta and t0 <= ta * S <= t1:
+                if kb >= ka:
+                    pts.append((ta, tb, round((kb - ka) / clk / (tb - ta), 3)))
+                if qa is not None and qb is not None and qb >= qa:
+                    rq.append((ta, tb, round((qb - qa) / 1e6 / (tb - ta), 2)))
+        all_rq += rq
+        ran = any(v for _a, _b, v in pts)
+        if ran:  # never on a CPU in range (pd-send's idle native threads): no track
+            _held_counter(w, w.counter_track(thread_track(tid), "cpu cores", "cores"), pts)
+            n_cpu += 1
+        if rq and (ran or any(v for _a, _b, v in rq)):  # a thread that ran and never waited: a measured 0
+            _held_counter(w, w.counter_track(thread_track(tid), "run-queue wait ms/s", "ms"), rq)
+            n_rq += 1
     if cpu_rows:
         notes.append(f"{tag}: cpu counters for {n_cpu} of {len(cpu_rows)} threads (the rest never ran)")
+    if all_rq:
+        summed = _summed(all_rq) if proc_runq else []
+        if summed:
+            tr = w.counter_track(proc_uuid, proc_runq, "ms")
+            for t, v in summed:
+                w.counter(tr, int(t * S), v)
+        notes.append(f"{tag}: run-queue wait counters for {n_rq} threads"
+                     + (f", summed on '{proc_runq}'" if summed else " (no process sum)"))
 
     if rec.mojo and os.path.exists(rec.mojo):
         notes.extend(_write_samples(rec, tag, trace_pid, threads, gc_iv, (t0, t1), node, ns, tmap, thread_track, sink,
                                     problems, reads))
     notes.append(f"{tag}: {len(ttrack)} thread tracks")
     return notes
+
+
+def _held_counter(w: TraceWriter, tr: int, pts: list[tuple[float, float, float]]) -> None:
+    """(from, to, value) intervals as a counter that holds each value over its interval, written where it
+    changes, and 0 at the end when the last value is not: nothing measured after."""
+    prev = None
+    for ta, _tb, v in pts:
+        if v != prev:
+            w.counter(tr, int(ta * S), v)
+            prev = v
+    if prev:
+        w.counter(tr, int(pts[-1][1] * S), 0.0)
+
+
+def _summed(parts: list[tuple[float, float, float]]) -> list[tuple[float, float]]:
+    """The sum of interval-held values: (time, value) where the rounded sum changes, ending at 0."""
+    ev: dict[float, float] = defaultdict(float)
+    for a, b, v in parts:
+        ev[a] += v
+        ev[b] -= v
+    out: list[tuple[float, float]] = []
+    acc, prev = 0.0, None
+    for t in sorted(ev):
+        acc += ev[t]
+        v = round(acc, 2) + 0.0  # no -0.0 from float residue
+        if v != prev:
+            out.append((t, v))
+            prev = v
+    return out
 
 
 def _write_samples(rec, tag, trace_pid, threads, gc_iv, t_range, node, ns, tmap, thread_track, sink, problems,

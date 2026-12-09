@@ -9,14 +9,16 @@
 -- forward above wall); traces from kits without the rate tracks fall back to it.
 -- wall ms/step = 1000 / steps per s. forward is the target forward only: with
 -- speculative decoding the draft and verify GPU time is in the gap, so the gap
--- is an upper bound on host time, not host time.
+-- is an upper bound on host time, not host time. steps_source names a stand-in
+-- for atom:forward_steps_total when the importer used one (its process label
+-- decode_steps=...): decode batches on dp_rank 0; NULL for the engine counter.
 
 INCLUDE PERFETTO MODULE atom.base;
 
 CREATE PERFETTO TABLE atom_decode(
   node STRING, steps_per_s DOUBLE, wall_ms DOUBLE, forward_ms DOUBLE, gap_ms_upper DOUBLE,
   batch DOUBLE, running DOUBLE, kv_usage DOUBLE, pd_transfer_s DOUBLE, pd_transfers_per_s DOUBLE,
-  pd_transfers_in_flight DOUBLE, means STRING
+  pd_transfers_in_flight DOUBLE, means STRING, steps_source STRING
 ) AS
 WITH m AS (SELECT node, track, mean FROM atom_proc_counter_mean WHERE role = 'decode engine (engine metrics)'),
 v AS (
@@ -41,5 +43,10 @@ SELECT node, steps_per_s, 1000.0 / steps_per_s AS wall_ms,
   coalesce(batch_ratio, batch_old) AS batch, running, kv_usage,
   coalesce(in_flight / per_s, xfer_old) AS pd_transfer_s, per_s AS pd_transfers_per_s,
   in_flight AS pd_transfers_in_flight,
-  iif(fwd_ratio IS NOT NULL, 'ratio of means', 'mean of 10 s ratios (older kit)') AS means
+  CASE WHEN fwd_ratio IS NOT NULL THEN 'ratio of means' WHEN fwd_old IS NOT NULL THEN 'mean of 10 s ratios (older import)'
+       ELSE 'forward not measured (no atom:gpu_forward_seconds: device timer off)' END AS means,
+  (SELECT substr(a.display_value, length('decode_steps=') + 1)
+   FROM process p JOIN args a ON a.arg_set_id = p.arg_set_id
+   WHERE p.name = v.node || ' · decode engine (engine metrics)' AND a.key GLOB 'chrome.process_label*'
+     AND a.display_value GLOB 'decode_steps=*' LIMIT 1) AS steps_source
 FROM v ORDER BY node;

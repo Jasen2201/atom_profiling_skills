@@ -207,6 +207,17 @@ def test_bad_runs_stop_the_generator_with_one_line_each(overview_runs, tmp_path,
     assert not out.exists()
 
 
+def test_a_sysprof_run_stops_the_generator(overview_runs, tmp_path, capsys):
+    sp = tmp_path / "sysprof"
+    sp.mkdir()
+    (sp / "findings.md").write_text('```json\n{"layer": "sysprof"}\n```\n')
+    out = tmp_path / "o"
+    assert overview.main(["--lang", "en", "--out", str(out), str(overview_runs["l1"][0]), str(sp)]) == 1
+    assert capsys.readouterr().err.splitlines() == [
+        f"{sp / 'findings.md'}: layer: expected one of ['l1', 'l2', 'l3']"]
+    assert not out.exists()
+
+
 def standalone(l3):
     """Make the L3 run standalone, its ktrace summary at artifacts/ktrace_summary.json."""
     summary = {"phases": {"load_sum": {"total_ns": 38520.0}, "normalize_store": {"total_ns": 745840.0}}}

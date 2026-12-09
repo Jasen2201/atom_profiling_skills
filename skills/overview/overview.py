@@ -37,6 +37,8 @@ sys.path[:0] = [str(HERE.parents[1] / "shared"), str(HERE.parent / "l1-serving")
 from atomprof import JSON_BLOCK, findings_block  # noqa: E402
 from l1_timeline import bundles, points  # noqa: E402
 
+LAYERS = ("l1", "l2", "l3")  # the layers a page covers; findings_block refuses any other
+
 # Every fixed string on the page; identifiers, values, units and prose are not translated.
 STRINGS = {
     "title": {"zh": "性能总览", "en": "Performance overview"},
@@ -151,9 +153,9 @@ def same_analysis(run_dirs):
     `none` with no pair. A pair is a dict: `run`, `field`, `value`,
     `against` [(run dir, value)] and `status`.
     """
-    runs = {"l1": [], "l2": [], "l3": []}
+    runs = {k: [] for k in LAYERS}
     for d in map(Path, run_dirs):
-        block = findings_block(d)
+        block = findings_block(d, LAYERS)
         runs[block["layer"]].append((d, block))
     l1 = [(d, get(b, "l2_handoff.baseline_forward_ms")) for d, b in runs["l1"]]
     l2 = [(d, d / "findings.md") for d, _ in runs["l2"]]
@@ -181,7 +183,7 @@ def same_analysis(run_dirs):
         if l2:
             pair(d, "inputs/l2_findings.md", copy if copy.is_file() else None, l2, same_bytes)
         elif l1:
-            value = get(findings_block(copy), field) if copy.is_file() else None
+            value = get(findings_block(copy, LAYERS), field) if copy.is_file() else None
             pair(d, f"inputs/l2_findings.md: {field}", value, l1, equal)
     statuses = {p["status"] for p in pairs}
     result = ("none" if not pairs else "mismatch" if "mismatch" in statuses
@@ -495,7 +497,7 @@ def load(run_dirs, out):
     for d in map(Path, run_dirs):
         path = d / "findings.md"
         try:
-            block = findings_block(path)
+            block = findings_block(path, LAYERS)
             text = path.read_text()
             report = read_object(side_file(d, block))
         except OSError as e:

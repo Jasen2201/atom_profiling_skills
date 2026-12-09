@@ -9,7 +9,8 @@
 -- attach catalogs' labels (atom/sysprof/attach/catalog.py). A rule with
 -- unless_span applies only to traces without a span of that name (an older
 -- catalog that did not split the wait out). rpc.dequeue's own time (the
--- unpickle of the batch: the worker's end of dispatch) is host.
+-- unpickle of the batch: the worker's end of dispatch) is host. ATOM main's
+-- call_func waits for its reply inline: dispatch.rpc's off-CPU self time is that wait (rule 22).
 CREATE PERFETTO TABLE atom_span_class(
   prio LONG, pattern STRING, parent STRING, class STRING, why STRING, unless_span STRING
 ) AS
@@ -36,6 +37,7 @@ SELECT column1 AS prio, column2 AS pattern, column3 AS parent, column4 AS class,
   (19, 'runner.kv_lock', NULL, 'other_wait', 'the load fan-out lock (self = the lock wait)', NULL),
   (20, 'rpc.dequeue', NULL, 'idle', 'older catalog: the read wait and the unpickle are one span', 'rpc.dequeue.wait'),
   (21, 'runner.staging_gate', NULL, 'compute_wait', 'the stage waits for its own GPU (forward S-2) before reusing a staging slot', NULL),
+  (22, 'dispatch.rpc', NULL, 'compute_wait', 'the runner''s reply, waited inside call_func (off-CPU self time; on-CPU is host)', 'dispatch.reply_wait'),
   (30, 'head.step', NULL, 'step', 'the head''s pass', NULL),
   (31, 'ec.step', NULL, 'step', 'a decode EngineCore''s step', NULL),
   (32, 'runner.forward', NULL, 'step', 'a runner''s forward RPC', NULL),

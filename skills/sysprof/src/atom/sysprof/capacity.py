@@ -5,7 +5,8 @@
 """Capacity ledger: how far a P/D point is from being bound by GPU compute alone, and where the gap goes.
 
 From the point's trace (engine metrics, client records; ``atom.capacity``) and, when the run directory is
-readable, the producer's per-pass log, its env and the Store start logs:
+readable, the producer's per-pass log, its launch env (both through the run's ``RunSource``: a skill run's prefill
+log slice and launch snapshot, a kit run's p/server.log and p/env.txt) and the Store start logs:
 
 1. **Pass time** per PP stage, ``t = a + b x new tokens + c x context`` (a: the per-pass fixed cost). With the
    per-pass log: each 10 s scrape's GPU seconds of the stage (F x wall) = a x its steps + b x the new tokens + c x
@@ -127,64 +128,76 @@ def _contract(tp) -> tuple[str | None, str | None]:
     return (r[0]["run"], r[0]["point"]) if r else (None, None)
 
 
-def _ipc_boundary(run: str | None) -> bool | None:
-    """Whether p/server.log shows the IPC stage boundary (read up to the first prefill pass); None without the log."""
-    p = Path(run) / "p" / "server.log" if run else None
+def _source(run: str | None):
+    """The run dir's RunSource (runsrc.open_run), None when it is not readable as a run."""
+    from atom.sysprof.runsrc import open_run
+
     try:
-        with p.open(errors="replace") as f:
-            for line in f:
-                if _IPC_READY in line:
-                    return True
-                if "Scheduled prefill batch" in line:
-                    return False
-    except (OSError, AttributeError):
+        return open_run(run) if run else None
+    except (OSError, ValueError):
+        return None
+
+
+def _log_name(src) -> str:
+    return "p/server.log" if getattr(src, "schema", "") == "kit" else "the prefill log"
+
+
+def _ipc_boundary(run: str | None, point: str | None = None) -> bool | None:
+    """Whether the producer's log shows the IPC stage boundary (read up to the first prefill pass); None without it."""
+    log = src.log("prefill", point) if (src := _source(run)) else None
+    if log is None or log.fmt != "atom":
+        return None
+    try:
+        with log.path.open(errors="replace") as f:
+            for _t, line in log.stamped(f, (_IPC_READY, "Scheduled prefill batch")):
+                return _IPC_READY in line
+    except OSError:
         return None
     return False
 
 
-def _env_inflight(run: str | None, pp: int) -> tuple[int, str]:
+def _env_inflight(run: str | None, pp: int, point: str | None = None) -> tuple[int, str]:
     """The PP head's in-flight cap as ATOM sets it: ATOM_PP_MAX_INFLIGHT when > 0, else the stage count, twice it
-    over the IPC stage boundary."""
-    try:
-        m = _INFLIGHT.search((Path(run) / "p" / "env.txt").read_text(errors="replace")) if run else None
-    except OSError:
-        m = None
+    over the IPC stage boundary. Read from the producer's launch env (absent: ATOM main's default 0)."""
+    src = _source(run)
+    snap = src.launch("prefill") if src else None
+    where = (snap or {}).get("source") or "the producer's launch env"
+    raw = ((snap or {}).get("env") or {}).get("ATOM_PP_MAX_INFLIGHT")
+    m = _INFLIGHT.search(f"ATOM_PP_MAX_INFLIGHT={raw}") if raw is not None else None
     if m and int(m.group(1)) > 0:
-        return int(m.group(1)), "p/env.txt"
-    ipc = _ipc_boundary(run)
-    env = "ATOM_PP_MAX_INFLIGHT=0 in p/env.txt" if m else "no ATOM_PP_MAX_INFLIGHT in p/env.txt"
+        return int(m.group(1)), where
+    ipc = _ipc_boundary(run, point)
+    env = (f"ATOM_PP_MAX_INFLIGHT=0 in {where}" if m else f"no ATOM_PP_MAX_INFLIGHT in {where} (ATOM main's default 0)"
+           if snap else "no launch env of the producer (ATOM main's default 0 assumed)")
     if ipc:
-        return 2 * pp, f"{env}: 2 x {pp} stages (the IPC stage boundary, p/server.log)"
-    return pp, f"{env}: {pp} stages" + ("" if ipc is False else " (the IPC boundary unknown: no p/server.log; 2 x over it)")
+        return 2 * pp, f"{env}: 2 x {pp} stages (the IPC stage boundary, {_log_name(src)})"
+    return pp, f"{env}: {pp} stages" + ("" if ipc is False else
+                                        f" (the IPC boundary unknown: no {_log_name(src)}; 2 x over it)")
 
 
-def log_passes(run: str | None, t_lo: float, t_hi: float) -> tuple[list[tuple[float, int, int, int, float]], str]:
-    """The head's prefill passes in [t_lo, t_hi] from <run>/p/server.log: (epoch, new tokens, context = sum over its
-    rows of done + new, rows, position work = sum of new x (done + new / 2)). The log clock is UTC time of day."""
-    p = Path(run) / "p" / "server.log" if run else None
-    if p is None or not p.is_file():
-        return [], "no per-pass log (run dir p/server.log)"
-    day = t_lo - t_lo % 86400
+def log_passes(run: str | None, t_lo: float, t_hi: float,
+               point: str | None = None) -> tuple[list[tuple[float, int, int, int, float]], str]:
+    """The head's prefill passes in [t_lo, t_hi] from the producer's log on its clock (RunSource.log): (epoch, new
+    tokens, context = sum over its rows of done + new, rows, position work = sum of new x (done + new / 2))."""
+    src = _source(run)
+    log = src.log("prefill", point) if src else None
+    if log is None or log.fmt != "atom":
+        return [], f"no per-pass log ({_log_name(src) if src else 'no readable run dir'}" + (
+            f": {log.fmt} format, not parsed)" if log else ")")
     out = []
     try:
-        with p.open(errors="replace") as f:
-            for line in f:
-                if "Scheduled prefill batch" not in line:
-                    continue
+        with log.path.open(errors="replace") as f:
+            for t, line in log.stamped(f, "Scheduled prefill batch"):
                 g = _PASS.search(line)
-                if not g:
-                    continue
-                t = day + int(g.group(1)) * 3600 + int(g.group(2)) * 60 + int(g.group(3))
-                t += 86400 if t < t_lo - 43200 else (-86400 if t > t_lo + 129600 else 0)
-                if not t_lo <= t <= t_hi:
+                if not g or not t_lo <= t <= t_hi:
                     continue
                 done = [int(x) for x in g.group(6).split(",") if x.strip()]
                 new = [int(x) for x in g.group(7).split(",") if x.strip()]
                 out.append((float(t), int(g.group(5)), sum(d + n for d, n in zip(done, new)), int(g.group(4)),
                             sum(n * (d + n / 2) for d, n in zip(done, new))))
     except OSError as e:
-        return [], f"p/server.log unreadable ({e.strerror})"
-    return out, f"p/server.log 'Scheduled prefill batch' ({len(out)} passes in the imported range)"
+        return [], f"{_log_name(src)} unreadable ({e.strerror})"
+    return out, f"{_log_name(src)} 'Scheduled prefill batch' ({len(out)} passes in the imported range)"
 
 
 # -- part 1: pass time ----------------------------------------------------------------------
@@ -352,7 +365,7 @@ def _fed(stages: dict[int, list[dict]], head: dict[int, dict], b: int, budget: f
         sel = []
         for ts, r in rb.items():
             h = head.get(ts)
-            if (r["r"] or 0.0) >= FED_R or not h or not h["passes"]:
+            if r["r"] is None or r["r"] >= FED_R or not h or not h["passes"]:  # R not measured: not known fed
                 continue
             if need_tok and h["tok"] / h["passes"] < FED_TOK * budget:
                 continue
@@ -371,8 +384,11 @@ def _fed(stages: dict[int, list[dict]], head: dict[int, dict], b: int, budget: f
         if not dt:
             continue
         f = sum(r["f"] * r["dt"] for r in rr) / dt
-        rw = sum((r["r"] or 0.0) * r["dt"] for r in rr) / dt
         steps = sum(r["steps"] for r in rr)
+        if any(r["r"] is None for r in rr):  # this stage's R not measured: its non-forward time is not modelled
+            out["stages"][s] = {"F": f, "R": None, "X": None, "x_ms_step": None}
+            continue
+        rw = sum(r["r"] * r["dt"] for r in rr) / dt
         out["stages"][s] = {"F": f, "R": rw, "X": 1 - f - rw, "x_ms_step": 1e3 * (1 - f - rw) * dt / steps if steps else None}
     return out
 
@@ -421,13 +437,13 @@ def _decode_at(dm: dict | None, r: float) -> tuple[float, float]:
 def _loop(lp: dict, dm: dict | None, levels: dict[str, float], measured: float) -> dict:
     """The closed-loop bounds (fixed point of lambda = C / cycle(lambda)) and the knee of each ceiling."""
     conc, lam0, lat, ttft, z = lp["conc"], lp["finished_per_s"], lp["latency_s"], lp["ttft_s"], lp["z_s"]
-    pq, prun, park = lp["producer_queue_s"] or 0.0, lp["producer_running_s"] or 0.0, lp["store_park_s"] or 0.0
+    pq, prun, park = lp["producer_queue_s"], lp["producer_running_s"], lp["store_park_s"]  # None: not measured
     dec = lat - ttft
     per_req = measured / lam0  # new tokens per finished request
 
     def cycle(lam: float, kept: float, slows: bool, cut: float = 0.0) -> float:
         slow = _decode_at(dm, lam / lam0)[1] / dm["t0_ms"] if slows else 1.0
-        return (ttft - pq) + kept - cut + dec * slow + z
+        return (ttft - (pq or 0.0)) + kept - cut + dec * slow + z
 
     def bound(kept: float, slows: bool, cut: float = 0.0) -> float:
         lam = lam0
@@ -444,13 +460,16 @@ def _loop(lp: dict, dm: dict | None, levels: dict[str, float], measured: float) 
             ("queue 0 but the Store-load park, decode slows", park, True, 0.0),
             ("producer time 0, decode unchanged", 0.0, False, prun), ("producer time 0, decode slows", 0.0, True, prun)]
     for name, kept, slows, cut in scen:
-        if slows and not dm:
+        # a scenario that removes an unmeasured term is not computed (its bound would be today's rate)
+        if (slows and not dm) or pq is None or kept is None or cut is None:
             continue
         lam = bound(kept, slows, cut)
         n, t = _decode_at(dm, lam / lam0) if slows else ((dm["N0"], dm["t0_ms"]) if dm else (None, None))
         out["bounds"][name] = {"req_s": lam, "new_tok_s": lam * per_req, "gain": lam / lam0 - 1, "cycle_s": conc / lam,
                                "decode_batch": n, "decode_step_ms": t}
     for k, tok in levels.items():
+        if pq is None:  # the knee is the cycle without the producer queue
+            break
         lam = tok / per_req
         out["knee"][k] = {"req_s": lam, "decode unchanged": lam * cycle(lam, 0.0, False),
                           "decode slows": lam * cycle(lam, 0.0, True) if dm else None}
@@ -641,7 +660,10 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
     out: dict = {"version": LEDGER_VERSION, "run": run, "point": point}
     a = _rows(tp, "SELECT * FROM atom_cap_a")
     if not a:
-        return {**out, "skipped": "no PP stage engine metrics in the trace (import the run with the current importer)"}
+        from atom.sysprof.coverage import ENGINE_CHANGE
+
+        return {**out, "skipped": ("no PP stage engine metrics (atom:pp_stage_seconds_total arrives with "
+                                   f"{ENGINE_CHANGE}); a device-busy share alone is an upper bound of compute")}
     a = a[0]
     b = a["binding_stage"]
     measured, T = a["measured_tok_s"], a["window_s"]
@@ -663,7 +685,7 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
     w = _rows(tp, "SELECT ts, ts_end FROM atom_window")[0]
     t_lo = min([h["ts_prev"] for h in head_all] + [w["ts"]]) / 1e9 - 1
     t_hi = max([h["ts"] for h in head_all] + [w["ts_end"]]) / 1e9 + 1
-    passes, psrc = log_passes(run, t_lo, t_hi)
+    passes, psrc = log_passes(run, t_lo, t_hi, point)
     win_passes = [p for p in passes if w["ts"] / 1e9 <= p[0] < w["ts_end"] / 1e9]
     bsrc = "given"
     if not budget:
@@ -675,7 +697,7 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
         budget, bsrc = max(big), "largest 10 s mean tok/pass (a lower bound: the run dir does not say)"
     if not budget:
         budget, bsrc = FULL_STEP_TOK, f"default {FULL_STEP_TOK:,.0f}"
-    inflight, isrc = _env_inflight(run, len(stages))
+    inflight, isrc = _env_inflight(run, len(stages), point)
     full = [p for p in win_passes if p[1] >= FULL_PASS * budget]
     # context a new token, per regressor: over the window and over its full passes
     per_tok = {CTX: {"window": sum(h["ctx"] for h in head_win.values()) / ht if ctx_ok and ht else None,
@@ -758,6 +780,8 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
         xb = fed["stages"][b]["X"]
         out["B1"] = {"tok_s": a["a_tok_s"] * (1 - xb), "F_reach": 1 - xb, "fed": fed}
         lv["B1"] = out["B1"]["tok_s"]
+    elif a["r"] is None:
+        out["B1"] = {"measured": False, "why": f"R_{b} (upstream wait) not measured: no upstream-wait part, no fed interval"}
     else:
         out["B1"] = {"measured": False, "why": f"under {FED_MIN_S:.0f} s of intervals with R_{b} < {FED_R:g}"}
     o_ms = {s: x["x_ms_step"] or 0.0 for s, x in fed["stages"].items()} if fed else {}
@@ -785,7 +809,7 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
     out["levels"] = {k: {"tok_s": v, "measured_over": measured / v} for k, v in lv.items() if v}
 
     # the binding stage's wall in points of its own full-step rate (sums to 100 up to the fit's residual)
-    if fb.get("a_ms") is not None and xw and b not in poor:
+    if fb.get("a_ms") is not None and xw and b not in poor and a["r"] is not None:  # the wall split needs R
         cb = budget / _t_ms(fb, budget, xw * budget) * 1e3
         p_fixed = max(0.0, hp - ht / budget) * fb["a_ms"] / 1e3 / T
         F, R, X = a["f"], a["r"], a["x"]
@@ -885,14 +909,19 @@ def render_md(led: dict) -> str:
               + "".join(f" {k} computed {v:.2f}: shown as 0." for k, v in neg.items())]
     lp = led.get("loop") or {}
     if lp.get("bounds"):
+        sp = lp["store_park_s"]
         L += ["", (f"Closed loop: C {lp['conc']:.0f}, {lp['inflight']:.1f} in service, {lp['req_s']:.3f} req/s, out of "
                    f"service Z {lp['z_s']:.2f} s (think {lp['think_per_req_s']:.2f} s a request); producer queue "
-                   f"{lp['producer_queue_s']:.2f} s (Store-load park {lp['store_park_s']:.2f} s of it); {lp.get('regime', '')}."), "",
+                   f"{lp['producer_queue_s']:.2f} s (Store-load park "
+                   + ("not measured" if sp is None else f"{sp:.2f} s") + f" of it); {lp.get('regime', '')}."), "",
               "| bound | req/s | new tok/s | vs now |", "|---|---|---|---|"]
         L += [f"| {k} | {x['req_s']:.2f} | {x['new_tok_s']:,.0f} | {x['gain']:+.1%} |" for k, x in lp["bounds"].items()]
         L += ["", "Knee N* (a ceiling's req/s x the cycle without the producer queue; decode unchanged - slowing): " + "; ".join(
             f"{k} {x['decode unchanged']:.0f}" + (f"-{x['decode slows']:.0f}" if x.get("decode slows") else "")
             for k, x in lp["knee"].items())]
+    elif lp.get("conc") is not None and lp.get("producer_queue_s") is None:
+        L += ["", "Closed loop: bounds and knee not measured: the producer queue time (atom:request_queue_time_seconds of "
+                  "the prefill server) is absent, and every bound removes it."]
     st = led.get("store") or {}
     if st.get("usable_over_plan") is not None:
         L += ["", f"Store: usable {st['usable_gib']:,.0f} of {st['planned_gib']:,.0f} GiB planned ({st['usable_over_plan']:.3f}); "

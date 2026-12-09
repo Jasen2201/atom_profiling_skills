@@ -9,10 +9,11 @@
 INCLUDE PERFETTO MODULE atom.base;
 
 -- Per node: kfd (GPU process evictions) imported, the window seconds its sampler read any GPU
--- process ('kfd sampler' spans), and memory (kernel series) imported.
+-- process ('kfd sampler' spans), and memory (kernel series) imported. A server key <node>/<server> is its node's.
 CREATE PERFETTO TABLE atom_health_recorded(node STRING, kfd BOOL, kfd_sampled_s DOUBLE, window_s DOUBLE, memory BOOL) AS
 WITH n AS (
-  SELECT DISTINCT substr(name, 1, instr(name, ' · ') - 1) AS node FROM process WHERE name GLOB '[PDN]*-* · *'
+  SELECT DISTINCT iif(instr(k, '/') > 0, substr(k, 1, instr(k, '/') - 1), k) AS node
+  FROM (SELECT substr(name, 1, instr(name, ' · ') - 1) AS k FROM process WHERE name GLOB '[PDNS]*-* · *')
 ),
 sp AS (
   SELECT substr(p.name, 1, instr(p.name, ' · ') - 1) AS node,

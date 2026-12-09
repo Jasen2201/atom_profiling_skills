@@ -2,21 +2,22 @@
 -- Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 -- Copyright (c) 2026 ATOM Project Contributors
 --
--- atom.tp: the engine's tracepoint notes (atom.sysprof.tp; export/tpnotes.py writes
--- them as instants of category 'tp' on the thread that noted them, args a, b, tp
--- (the kind), instance (the noting process life), seq_key). a / b by kind:
--- req.arrive (seq.id, key(request id)), req.admit (seq.id, tokens to compute on P; on
--- D the tokens it must receive), pp.batch (batch seq, rows), pp.stage_recv (batch
--- seq, stage), pp.stage_done (batch seq), rpc.enq / rpc.deq (forward seq,
--- key(method)), pd.submit / pd.exec (xfer key, dst blocks), pd.done (xfer key, ok),
--- d.landed (seq.id, hit_tokens << 32 | prompt_tokens), d.first (seq.id; on the P head
--- the prefill's token), pd.handoff (seq.id, xfer key), d.recv (xfer key, seq.id),
--- pd.notify (sends still queued). seq_key qualifies a seq.id by the process life that
--- noted it (seq.id restarts at every launch); the xfer key is (P IP, P's seq.id): it
--- repeats when P relaunches inside one trace, so matches across processes take the
--- nearest note in time. Times on different nodes carry their clocks' error. Tables:
--- atom_tp_note, atom_pd_send_exact, atom_req_chain, atom_pp_pass, atom_route_miss.
--- Empty on a trace without notes.
+-- atom.tp: the engine's tracepoint notes (atom.utils.tracepoints, ROCm/ATOM#4348 (open), or an older tree's
+-- atom.sysprof.tp patch; export/tpnotes.py writes them as instants of category 'tp' on the thread that noted
+-- them, args a, b, tp (the kind), instance (the noting process life), seq_key). a / b by kind:
+-- req.arrive (seq.id, key(request id)), req.admit (seq.id, tokens to compute on P; on D the tokens it must
+-- receive), pp.batch (batch seq, rows), pp.stage_recv (batch seq, stage), pp.stage_done (batch seq),
+-- rpc.enq / rpc.deq (forward seq, key(method)), pd.submit / pd.exec (xfer key, ctp << 32 | dst blocks),
+-- pd.done (xfer key, ctp << 32 | ok), d.landed (seq.id, hit_tokens << 32 | prompt_tokens), d.first (seq.id;
+-- on the P head the prefill's token), pd.handoff (seq.id, xfer key), d.recv (xfer key, seq.id: only for a
+-- request with a transfer id, again on a re-admission after preemption), pd.notify (sends still queued).
+-- ctp is the consumer TP rank whose write request the send serves: each of D's TP ranks sends its own; an
+-- older note (b < 2^32) reads ctp 0. seq_key qualifies a seq.id by the process life that noted it (seq.id
+-- restarts at every launch); the xfer key is key(producer IP, producer base handshake port, transfer_id) on
+-- #4348 (an older patch: key(producer IP, transfer_id)), transfer_id being P's seq.id: it repeats when P
+-- relaunches inside one trace, so matches across processes take the nearest note in time. Times on different
+-- nodes carry their clocks' error. Tables: atom_tp_note, atom_pd_send_exact, atom_req_chain, atom_pp_pass,
+-- atom_route_miss. Empty on a trace without notes.
 
 INCLUDE PERFETTO MODULE atom.procs;
 
@@ -39,45 +40,50 @@ JOIN thread t USING (utid)
 LEFT JOIN atom_process p ON p.upid = t.upid
 WHERE s.category = 'tp' AND s.dur = 0;
 
--- One row per P->D send (a pd.exec; id = its note): its transfer key, the stage process
--- life that sent it, its submit (the k-th of the key in that life pairs with the k-th
--- exec: one FIFO executor) and done (the next done of the key on the exec's thread). A
--- pairing whose counts differ is not made (NULL): a lost note would shift every later
--- pair. exec_to_done = ready_wait (the pd.ready_wait spans on the exec's thread inside
--- it: the pd-send child waiting for its stage's READY; in-process sends wait for the KV
--- on a CUDA event inside the write, so ~0 there) + write (build, staging, RDMA, completion).
+-- One row per P->D send (a pd.exec; id = its note): its transfer key, the consumer TP rank it serves (ctp), the
+-- stage process life that sent it, its submit (the k-th of (key, ctp) in that life pairs with the k-th exec: one
+-- FIFO executor) and done (the next done of (key, ctp) on the exec's thread). A pairing whose counts differ is
+-- not made (NULL): a lost note would shift every later pair. exec_to_done = ready_wait (the pd.ready_wait spans
+-- on the exec's thread inside it: the pd-send child waiting for its stage's READY; in-process sends wait for the
+-- KV on a CUDA event inside the write, so ~0 there) + write (build, staging, RDMA, completion).
 CREATE PERFETTO TABLE atom_pd_send_exact(
-  id LONG, xfer_key LONG, upid LONG, instance LONG, process STRING, node STRING, stage LONG,
+  id LONG, xfer_key LONG, ctp LONG, upid LONG, instance LONG, process STRING, node STRING, stage LONG,
   send_idx LONG, sends LONG, utid LONG, thread STRING, submit_ts LONG, exec_ts LONG, done_ts LONG,
   queue_ms DOUBLE, exec_to_done_ms DOUBLE, ready_wait_ms DOUBLE, write_ms DOUBLE, blocks LONG, ok LONG
 ) AS
-WITH sub AS (
-  SELECT instance, a AS xfer_key, ts,
-    row_number() OVER (PARTITION BY instance, a ORDER BY ts, id) AS k,
-    count() OVER (PARTITION BY instance, a) AS cnt
-  FROM atom_tp_note WHERE kind = 'pd.submit'
+WITH sn AS (
+  SELECT id, ts, upid, instance, process, node, stage, utid, thread, kind, a AS xfer_key, b >> 32 AS ctp,
+    b & 4294967295 AS v
+  FROM atom_tp_note WHERE kind IN ('pd.submit', 'pd.exec', 'pd.done')
+),
+sub AS (
+  SELECT instance, xfer_key, ctp, ts,
+    row_number() OVER (PARTITION BY instance, xfer_key, ctp ORDER BY ts, id) AS k,
+    count() OVER (PARTITION BY instance, xfer_key, ctp) AS cnt
+  FROM sn WHERE kind = 'pd.submit'
 ),
 ex AS (
-  SELECT id, upid, instance, process, node, stage, utid, thread, a AS xfer_key, ts, b AS blocks,
-    row_number() OVER (PARTITION BY instance, a ORDER BY ts, id) AS k,
-    count() OVER (PARTITION BY instance, a) AS cnt,
-    row_number() OVER (PARTITION BY utid, instance, a ORDER BY ts, id) AS kt,
-    count() OVER (PARTITION BY utid, instance, a) AS cnt_t
-  FROM atom_tp_note WHERE kind = 'pd.exec'
+  SELECT id, upid, instance, process, node, stage, utid, thread, xfer_key, ctp, ts, v AS blocks,
+    row_number() OVER (PARTITION BY instance, xfer_key, ctp ORDER BY ts, id) AS k,
+    count() OVER (PARTITION BY instance, xfer_key, ctp) AS cnt,
+    row_number() OVER (PARTITION BY utid, instance, xfer_key, ctp ORDER BY ts, id) AS kt,
+    count() OVER (PARTITION BY utid, instance, xfer_key, ctp) AS cnt_t
+  FROM sn WHERE kind = 'pd.exec'
 ),
 dn AS (
-  SELECT utid, instance, a AS xfer_key, ts, b AS ok,
-    row_number() OVER (PARTITION BY utid, instance, a ORDER BY ts, id) AS kt,
-    count() OVER (PARTITION BY utid, instance, a) AS cnt_t
-  FROM atom_tp_note WHERE kind = 'pd.done'
+  SELECT utid, instance, xfer_key, ctp, ts, v AS ok,
+    row_number() OVER (PARTITION BY utid, instance, xfer_key, ctp ORDER BY ts, id) AS kt,
+    count() OVER (PARTITION BY utid, instance, xfer_key, ctp) AS cnt_t
+  FROM sn WHERE kind = 'pd.done'
 ),
 x AS (
-  SELECT ex.id, ex.xfer_key, ex.upid, ex.instance, ex.process, ex.node, ex.stage, ex.k AS send_idx,
+  SELECT ex.id, ex.xfer_key, ex.ctp, ex.upid, ex.instance, ex.process, ex.node, ex.stage, ex.k AS send_idx,
     ex.cnt AS sends, ex.utid, ex.thread, sub.ts AS submit_ts, ex.ts AS exec_ts, dn.ts AS done_ts,
     ex.blocks, dn.ok
   FROM ex
-  LEFT JOIN sub ON sub.instance = ex.instance AND sub.xfer_key = ex.xfer_key AND sub.k = ex.k AND sub.cnt = ex.cnt
-  LEFT JOIN dn ON dn.utid = ex.utid AND dn.instance = ex.instance AND dn.xfer_key = ex.xfer_key
+  LEFT JOIN sub ON sub.instance = ex.instance AND sub.xfer_key = ex.xfer_key AND sub.ctp = ex.ctp AND sub.k = ex.k
+    AND sub.cnt = ex.cnt
+  LEFT JOIN dn ON dn.utid = ex.utid AND dn.instance = ex.instance AND dn.xfer_key = ex.xfer_key AND dn.ctp = ex.ctp
     AND dn.kt = ex.kt AND dn.cnt_t = ex.cnt_t
 ),
 rw AS (
@@ -88,7 +94,7 @@ rw AS (
     AND s.ts < x.done_ts AND s.ts + s.dur > x.exec_ts
   GROUP BY x.id
 )
-SELECT x.id, x.xfer_key, x.upid, x.instance, x.process, x.node, x.stage, x.send_idx, x.sends, x.utid, x.thread,
+SELECT x.id, x.xfer_key, x.ctp, x.upid, x.instance, x.process, x.node, x.stage, x.send_idx, x.sends, x.utid, x.thread,
   x.submit_ts, x.exec_ts, x.done_ts,
   (x.exec_ts - x.submit_ts) / 1e6 AS queue_ms,
   (x.done_ts - x.exec_ts) / 1e6 AS exec_to_done_ms,
@@ -246,11 +252,12 @@ FROM k
 ORDER BY d_recv;
 
 -- One row per PP pass and downstream stage (the head, stage 0, notes no forward done).
---   head_ts: the last pp.batch of the batch seq on the stage's node <= recv + 1 ms (the
---     head notes after its fan-out send; a whole-table fallback repeats the seq later).
+--   head_ts: the last pp.batch of the batch seq on the stage's node <= recv + 1 ms. #4348 notes
+--     it after pickling, before the first send, so no recv precedes it and transit is never
+--     negative; the 1 ms covers an older patch's note after the send (harmless on #4348).
 --     PP runs on one node: a stage on another node gets none.
 --   The k-th recv of a batch seq in a stage life pairs with its k-th done.
---   transit = recv - head send (a few us below 0 can show); fwd = done - recv (the
+--   transit = recv - head send; fwd = done - recv (the
 --     forward RPC: upstream wait + compute + launch); upstream_recv = the stage's runners'
 --     runner.recv inside it (the slowest runner; NULL when they record none), so fwd -
 --     upstream_recv is the stage's own part; meta_wait = recv - its previous done (waiting

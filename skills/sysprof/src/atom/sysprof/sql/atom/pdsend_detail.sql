@@ -6,15 +6,17 @@
 -- (a) pd.build (TransferPlan.direct_descriptors) in absolute ms per send, per
 --     minute and per stage, beside the load (sends/s, sends in flight, client
 --     requests in flight, pages and producer NIC bytes per request); fits
---     ms = a + b * x for its size (T9 args, when recorded: pd.build items /
+--     ms = a + b * x for its size (argument captures, when recorded: pd.build items /
 --     pages / desc, pd.xfer dst_blocks) and for what runs beside it.
 -- (b) where a send's wall goes: on CPU, in the run queue, other off-CPU (GIL wait
 --     or blocking) per sending thread; pd.build's own CPU share from the span
 --     CPU clocks; austin samples inside pd.build; the paired queue wait.
 -- grp = the pd-send process's upid, or -1 for every pd-send together ('(all
 -- pd-send)'); minute = (start - window start) / 60 s, NULL = the whole window.
--- Percentiles are nearest-rank. Empty on a trace without pd-send spans; columns
--- whose input the trace lacks are NULL (atom_pd_detail_inputs says which).
+-- Percentiles are nearest-rank. "pd-send" is any sending process (atom.pdsend: a send
+-- subprocess, or a runner on ATOM main's default in-runner path): its spans of the write path
+-- are a send subprocess's every span and a runner's under pd.xfer. Empty on a trace without
+-- pd.xfer spans; columns whose input the trace lacks are NULL (atom_pd_detail_inputs says which).
 
 INCLUDE PERFETTO MODULE atom.pdsend;
 INCLUDE PERFETTO MODULE atom.cpuprof;
@@ -22,13 +24,13 @@ INCLUDE PERFETTO MODULE atom.requests;
 INCLUDE PERFETTO MODULE atom.health;
 INCLUDE PERFETTO MODULE intervals.intersect;
 
--- The pd-send spans this module reads (the window's, clipped as atom_span).
+-- The send spans this module reads (the window's, clipped as atom_span).
 CREATE PERFETTO TABLE _atom_pd_span(
   id LONG, upid LONG, utid LONG, ts LONG, dur LONG, name STRING, root_id LONG, parent STRING, cpu_ms DOUBLE,
   clipped LONG, depth LONG
 ) AS
 SELECT id, upid, utid, ts, dur, name, root_id, parent, cpu_ms, clipped, depth FROM atom_span
-WHERE role = 'pd_send' AND (name IN ('pd.xfer', 'pd.build', 'pd.rdma', 'cuda.stream_sync')
+WHERE (role = 'pd_send' OR root = 'pd.xfer') AND (name IN ('pd.xfer', 'pd.build', 'pd.rdma', 'cuda.stream_sync')
   OR cpu_ms IS NOT NULL OR (name GLOB 'gc.gen*' AND parent = 'pd.build'));
 
 -- Per pd.build call: the process's sends in flight (pd.xfer on any thread) and
@@ -49,8 +51,8 @@ SELECT b.id, b.root_id, b.dur,
 FROM bld b LEFT JOIN ov_x x USING (id) LEFT JOIN ov_r r USING (id) LEFT JOIN ov_b o USING (id);
 
 -- One row per send (pd.xfer wholly in the window, as atom_pd_xfer): its pd.build
--- calls summed (wall, GC inside them; T9 return args items / pages / desc summed
--- when every call has one), its pd.xfer T9 args (transfer: the request's id,
+-- calls summed (wall, GC inside them; return-value captures items / pages / desc summed
+-- when every call has one), its pd.xfer argument captures (transfer: the request's id,
 -- dst_blocks: its destination pages), the time-weighted context of its builds
 -- (above), its sub-steps that carry their own CPU clock (pd.rdma ...: wall and
 -- CPU; only the outermost: pd.rdma nests in pd.rdma_pages when a page table has no
@@ -116,8 +118,8 @@ LEFT JOIN sub s USING (id), atom_window w;
 --   build_*_ms         a send's pd.build calls summed (sends that ran pd.build)
 --   build_share        sum pd.build / sum send wall; build_gc_share GC inside pd.build
 --   inflight_mean      the process's sends in flight during pd.build (time-weighted)
---   pages_mean         pd.build pages per send (T9); dst_blocks_mean pd.xfer dst_blocks
---   transfers          distinct pd.xfer transfer ids (T9: requests) started in the minute;
+--   pages_mean         pd.build pages per send (argument capture); dst_blocks_mean pd.xfer dst_blocks
+--   transfers          distinct pd.xfer transfer ids (requests) started in the minute;
 --                      sends_per_transfer, dst_blocks_per_transfer (a request's pages over
 --                      the grp's sends: every stage and consumer rank for -1)
 --   client_inflight    client requests in flight ('client · requests' lanes)
@@ -230,7 +232,7 @@ LEFT JOIN nsends nsd ON nsd.node IS a.node AND nsd.minute IS a.minute
 ORDER BY a.grp = -1 DESC, a.stage, a.grp, a.minute IS NOT NULL, a.minute;
 
 -- (a) ms = a + b * x per send (least squares over the window's sends that ran
--- pd.build), per pd-send process and for all (grp -1). x (T9 args only when recorded):
+-- pd.build), per pd-send process and for all (grp -1). x (argument captures only when recorded):
 --   'items'                  pd.build items (regions x slot chunks: the per-item loop's count);
 --   'pages', 'desc'          pd.build pages (len(dst)), descriptors out;
 --   'dst_blocks'             pd.xfer dst_blocks (the send's pages, when pd.build has no args);
@@ -375,7 +377,8 @@ ORDER BY g.grp = -1 DESC, g.stage, g.grp;
 CREATE PERFETTO TABLE _atom_pd_sample(
   id LONG, ts LONG, upid LONG, utid LONG, weight LONG, leaf STRING, callsite_id LONG, in_build LONG, span STRING
 ) AS
-WITH smp AS (SELECT id, ts, dur, utid, upid, weight, leaf, callsite_id FROM atom_sample WHERE role = 'pd_send'),
+WITH smp AS (SELECT id, ts, dur, utid, upid, weight, leaf, callsite_id FROM atom_sample
+             WHERE utid IN (SELECT DISTINCT utid FROM atom_pd_xfer)),
 xf AS (SELECT id, ts, dur, utid FROM _atom_pd_span WHERE name = 'pd.xfer' AND dur > 0),
 bl AS (SELECT id, ts, dur, utid FROM _atom_pd_span WHERE (name = 'pd.build' OR parent = 'pd.build') AND dur > 0),
 in_x AS (SELECT DISTINCT id_0 AS id FROM _interval_intersect!((smp, xf), (utid))),
@@ -411,11 +414,11 @@ FROM e1;
 CREATE PERFETTO TABLE _atom_pd_slot(id LONG, root_id LONG, ts LONG, staged LONG, rdma_ms DOUBLE, build_ms DOUBLE) AS
 WITH sl AS MATERIALIZED (
   SELECT id, ts, dur, utid, root_id FROM atom_span
-  WHERE role = 'pd_send' AND name = 'pd.slot' AND dur > 0 AND root_id IN (SELECT id FROM atom_pd_send_one)
+  WHERE name = 'pd.slot' AND dur > 0 AND root_id IN (SELECT id FROM atom_pd_send_one)
 ),
 sl2 AS (SELECT id, ts, dur, utid FROM sl),
-bl AS (SELECT id, ts, dur, utid FROM atom_span WHERE role = 'pd_send' AND name = 'pd.build' AND parent = 'pd.slot' AND dur > 0),
-rd AS (SELECT id, ts, dur, utid FROM atom_span WHERE role = 'pd_send' AND name = 'pd.rdma' AND dur > 0),
+bl AS (SELECT id, ts, dur, utid FROM atom_span WHERE root = 'pd.xfer' AND name = 'pd.build' AND parent = 'pd.slot' AND dur > 0),
+rd AS (SELECT id, ts, dur, utid FROM atom_span WHERE root = 'pd.xfer' AND name = 'pd.rdma' AND dur > 0),
 b AS MATERIALIZED (SELECT id_0 AS id, sum(dur) AS d FROM _interval_intersect!((sl2, bl), (utid)) GROUP BY id_0),
 r AS MATERIALIZED (SELECT id_0 AS id, sum(dur) AS d FROM _interval_intersect!((sl2, rd), (utid)) GROUP BY id_0)
 SELECT sl.id, sl.root_id, sl.ts, b.id IS NOT NULL AS staged, coalesce(r.d, 0) / 1e6 AS rdma_ms,
@@ -472,7 +475,7 @@ cw AS (  -- a wait that runs out stages the rest of its send and ends its waits:
   -- a send's last credit wait with a staged slot after it
   SELECT s.event, count(*) AS n
   FROM (SELECT root_id, max(ts + dur) AS t_end FROM atom_span
-        WHERE role = 'pd_send' AND name = 'pd.credit_wait' AND root_id IN (SELECT id FROM st) GROUP BY root_id) a
+        WHERE name = 'pd.credit_wait' AND root_id IN (SELECT id FROM st) GROUP BY root_id) a
   JOIN st s ON s.id = a.root_id
   JOIN (SELECT root_id, max(ts) AS ts FROM _atom_pd_slot WHERE staged GROUP BY root_id) x
     ON x.root_id = a.root_id AND x.ts >= a.t_end
@@ -481,14 +484,14 @@ cw AS (  -- a wait that runs out stages the rest of its send and ends its waits:
 gc AS (
   SELECT ev.event, g.upid, g.name, g.dur, row_number() OVER (PARTITION BY ev.event ORDER BY g.dur DESC) AS rn
   FROM ev JOIN atom_span g ON g.ts < ev.t1 AND g.ts + g.dur > ev.t0
-  WHERE g.role = 'pd_send' AND g.name GLOB 'gc.gen*'
+  WHERE g.upid IN (SELECT DISTINCT upid FROM atom_pd_xfer) AND g.name GLOB 'gc.gen*'
 ),
 gcs AS (
   SELECT gc.event, gc.dur, gc.name, p.label,
     (SELECT count(*) FROM st WHERE st.event = gc.event AND st.upid = gc.upid) AS n
   FROM gc LEFT JOIN atom_process p USING (upid) WHERE gc.rn = 1
 ),
-pd_nodes AS (SELECT DISTINCT node FROM atom_process WHERE role = 'pd_send' OR node GLOB 'D*'),
+pd_nodes AS (SELECT DISTINCT node FROM atom_process WHERE upid IN (SELECT upid FROM atom_pd_xfer) OR node GLOB 'D*'),
 kfd AS (  -- event +- 5 s on the pd-send and decode nodes (a slow decode holds the landing credits)
   SELECT ev.event, sum(i.value * (min(i.ts + i.dur, ev.t1 + 5000000000) - max(i.ts, ev.t0 - 5000000000))) / 1e9 AS s
   FROM ev JOIN _atom_health_iv i ON i.ts < ev.t1 + 5000000000 AND i.ts + i.dur > ev.t0 - 5000000000
@@ -525,7 +528,7 @@ SELECT ev.event, sz.big_share, sz.spp AS slots_per_send, base.spp AS window_slot
   sz.rs AS rdma_staged_ms, sz.rl AS rdma_landed_ms, base.rs AS window_rdma_staged_ms, base.rl AS window_rdma_landed_ms,
   -- what the staged slots cost over landing them: their pd.rdma past the landed rate, plus their pd.build
   max(0.0, sz.rs_sum - sz.n_staged * coalesce(sz.rl, base.rl, 0) + sz.build_sum) / nullif(sz.wall_ms, 0) AS staged_cost_share,
-  EXISTS (SELECT 1 FROM atom_span WHERE role = 'pd_send' AND name = 'pd.credit_wait') AS landing,
+  EXISTS (SELECT 1 FROM atom_span WHERE name = 'pd.credit_wait') AS landing,
   gcs.dur / 1e6 AS gc_ms, gcs.label AS gc_process, gcs.name AS gc_gen, gcs.n * 1.0 / ev.sends AS gc_proc_share,
   iif(EXISTS (SELECT 1 FROM _atom_health_ev_track WHERE node IN (SELECT node FROM pd_nodes)), coalesce(kfd.s, 0.0), NULL)
     AS kfd_evicted_s,
@@ -545,7 +548,8 @@ LEFT JOIN mem USING (event) LEFT JOIN sto USING (event), base;
 -- self time and its share, their on-CPU share (span CPU clock: near 1 = spinning,
 -- e.g. a busy-polled RDMA completion; near 0 = blocked), and the queue it left:
 -- the longest paired queue wait and the sends queued >= 100 ms that started from
--- the event's start to 5 s after its end. scope: 'every pd-send' when all the
+-- the event's start to 5 s after its end (both NULL when none of those sends has a paired
+-- queue wait: a runner's sends, or no listener span). scope: 'every pd-send' when all the
 -- trace's pd-send processes stall together (a shared cause: every stage sends its
 -- layers of the same requests), else 'some pd-sends'. idle_before_s: seconds since the last
 -- send of any pd-send ended before the event: from the full-window aggregates when the
@@ -587,14 +591,15 @@ workers AS (
 steps AS (
   SELECT e2.event, a.name, sum(a.self_dur) AS self_dur
   FROM e2 JOIN (SELECT root_id, name, self_dur FROM atom_span
-                WHERE role = 'pd_send' AND root_id IN (SELECT id FROM lng)) a ON a.root_id = e2.id
+                WHERE root_id IN (SELECT id FROM lng)) a ON a.root_id = e2.id
   GROUP BY e2.event, a.name
 ),
 top AS (
   SELECT event, name, self_dur, row_number() OVER (PARTITION BY event ORDER BY self_dur DESC) AS rn FROM steps
 ),
 q AS (
-  SELECT ev.event, max(o.queue_ms) AS qmax, sum(iif(o.queue_ms >= 100, 1, 0)) AS q100
+  SELECT ev.event, max(o.queue_ms) AS qmax,
+    iif(count(o.queue_ms) > 0, sum(iif(o.queue_ms >= 100, 1, 0)), NULL) AS q100  -- NULL: no queue wait measured
   FROM ev JOIN atom_pd_send_one o ON o.ts >= ev.t0 AND o.ts <= ev.t1 + 5000000000
   GROUP BY ev.event
 ),
@@ -620,7 +625,7 @@ nic_w AS (
 allx AS MATERIALIZED (
   SELECT sl.ts + sl.dur AS t_end FROM slice sl JOIN thread_track tt ON sl.track_id = tt.id
   JOIN thread th USING (utid) JOIN atom_process p ON p.upid = th.upid
-  WHERE sl.name = 'pd.xfer' AND p.role = 'pd_send'
+  WHERE sl.name = 'pd.xfer'
 ),
 dw AS MATERIALIZED (SELECT ts FROM slice WHERE name = 'detail window'),
 evw AS MATERIALIZED (  -- each event's detail window start (NULL without detail windows)
@@ -643,7 +648,7 @@ aggx AS MATERIALIZED (
   FROM counter c
   WHERE c.track_id IN (
     SELECT t.id FROM thread_counter_track t JOIN thread th USING (utid)
-    WHERE th.upid IN (SELECT upid FROM atom_process WHERE role = 'pd_send')
+    WHERE th.upid IN (SELECT DISTINCT upid FROM atom_pd_xfer)
       AND (t.name IN ('agg total · pd.xfer', 'agg self · pd.xfer')
         OR t.name GLOB 'agg total · * > pd.xfer' OR t.name GLOB 'agg self · * > pd.xfer'))
 ),
@@ -925,7 +930,7 @@ ORDER BY p.stage, a.grp, a.utid IS NOT NULL, a.wall DESC;
 --     <listcomp>, <dictcomp>, <setcomp>, <lambda>): per-element Python by
 --     construction (3.12 inlines list/dict/set comprehensions into their
 --     function, so an explicit or inlined loop shows only as its function's self
---     time: read lines and the T9 fit for those);
+--     time: read lines and the argument fit for those);
 --   in_loop_share: the share of the function's samples under a loop frame;
 --   loop_share_of_build: the share of all pd.build samples under a loop frame;
 --   file: the frame's source (short); lines: the leaf lines with the most self
@@ -1024,7 +1029,7 @@ WITH w0 AS (
 ),
 oth AS (
   SELECT a.id, a.upid, a.utid, a.ts, a.leaf, a.thread FROM atom_sample a
-  WHERE a.role = 'pd_send' AND a.leaf != '<off-CPU>' AND a.upid IN (SELECT DISTINCT upid FROM w0)
+  WHERE a.leaf != '<off-CPU>' AND a.upid IN (SELECT DISTINCT upid FROM w0)
 ),
 sp AS MATERIALIZED (SELECT sample_id AS id, span FROM atom_sample_span WHERE sample_id IN (SELECT id FROM oth)),
 co AS (
@@ -1064,7 +1069,7 @@ CREATE PERFETTO TABLE atom_pd_build_wait_holders(
 WITH w0 AS (SELECT id, upid, utid, ts FROM _atom_pd_sample WHERE in_build AND leaf = '<off-CPU>'),
 run AS MATERIALIZED (
   SELECT a.upid, a.utid, a.ts FROM atom_sample a
-  WHERE a.role = 'pd_send' AND a.leaf NOT IN ('<off-CPU>', '<GC>', '<stack not readable>')
+  WHERE a.leaf NOT IN ('<off-CPU>', '<GC>', '<stack not readable>')
     AND a.upid IN (SELECT DISTINCT upid FROM w0)
 ),
 -- the running samples inside a send (their span; pd.rdma* / cuda.* may run without the GIL)

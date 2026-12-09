@@ -92,6 +92,7 @@ class NodeDir:
     def __init__(self, path: str, host: str | None = None):
         self.path = path
         self.host = host or os.path.basename(os.path.normpath(path))
+        self.extra_spans: list[str] = []  # other dirs of drain files (attach mode: the servers' own spans dir)
 
     def collector(self) -> dict:
         p = os.path.join(self.path, "collector.json")
@@ -146,7 +147,8 @@ class NodeDir:
             r = out[key] = by_pid[pid] = ProcRec(pid, key)
             return r
 
-        files = sorted(glob.glob(os.path.join(self.path, "spans", "spans-*.bin")), key=os.path.getmtime)
+        files = sorted((f for d in (os.path.join(self.path, "spans"), *self.extra_spans)
+                        for f in glob.glob(os.path.join(d, "spans-*.bin"))), key=os.path.getmtime)
         for f in files:  # only where procs.jsonl names no drain file
             if f in named or (pid := drain_pid(f)) is None:
                 continue

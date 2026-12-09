@@ -4,11 +4,10 @@
 
 """gpuclk.py OUTDIR STOP_FILE [--with-pid PID]: each GPU's clocks, power and temperatures, 1 Hz, until STOP_FILE.
 
-The kit's telemetry/node_sampler.sh starts it beside node_sampler.py (deployed as
-node/sysprof/gpuclk_sampler.py) with the same OUTDIR and STOP file and the node
-sampler's pid: it stops on STOP_FILE or when that pid is gone. Host side, stdlib
-only, Python >= 3.10 (the nodes' python3). Every tick, each amdgpu card that
-node_sampler.py samples (card<N> with gpu_busy_percent), from its hwmon:
+The node sampler (atom_sysprof_node.py) starts it beside itself with the same OUTDIR and STOP
+file and the node sampler's pid: it stops on STOP_FILE or when that pid is gone. Host side,
+stdlib only, Python >= 3.10 (the nodes' python3). Every tick, each amdgpu card that the node
+sampler samples (card<N> with gpu_busy_percent), from its hwmon:
 
   gpuclk-<host>.csv  epoch,gpu,sclk_mhz,mclk_mhz,power_w,power_cap_w,temp_junction_c,temp_mem_c
                      gpu = PCI address (as gpu-<host>.csv); an unreadable value is empty.

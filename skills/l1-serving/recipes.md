@@ -94,8 +94,9 @@ them is listed in `shared/conventions.md` (Locating ATOM).
   lines are not read: they miss a failure the consumer declares after its
   producer goes silent.
 - AIPerf `logs/aiperf.log`: at the end of each phase, `Phase <phase>
-  complete | completed=<n>, cancelled=<n>, errors=<n> | ...`, numbers
-  with thousands separators. A `Phase <phase> timed out ... cancelled=0`
+  (<kind>) complete | completed=<n>, cancelled=<n>, errors=<n> | ...`
+  (AIPerf 0.12; 0.8.0 has no `(<kind>)`), numbers with thousands
+  separators. A `Phase <phase> timed out ... cancelled=0`
   warning comes before it when the grace period expires; its count is not
   the phase's. A cancelled request leaves no record in
   `profile_export.jsonl`.

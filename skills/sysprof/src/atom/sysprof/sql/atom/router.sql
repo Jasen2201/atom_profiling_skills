@@ -54,7 +54,7 @@ CREATE PERFETTO FUNCTION _atom_rh_minute(ts LONG) RETURNS LONG AS
 SELECT iif($ts >= w.ts, ($ts - w.ts) / 60000000000, -((w.ts - $ts - 1) / 60000000000) - 1) FROM atom_window w;
 
 -- Flags: run-queue >= 100 / 100 / 250 ms router / client (not in its start-up) / API server, event loop >= 350 ms, send
--- delay >= 1 s. 16 healthy points peak 60 / 58 / 200, 252 ms, 0.69 s; B2 256 / 333 / 287, 464, 1.02 s.
+-- delay >= 1 s.
 CREATE PERFETTO FUNCTION _atom_rh_flags(goaway LONG, c5xx LONG, c4xx LONG, fails LONG, session LONG, cerr LONG,
   aerr LONG, rq DOUBLE, aq DOUBLE, cq DOUBLE, late DOUBLE, delay DOUBLE) RETURNS STRING AS
 SELECT iif(x = '', '', substr(x, 3)) FROM (SELECT
@@ -145,8 +145,8 @@ WITH e AS (
   UNION ALL
   SELECT ts, 'sched csv', 'run-queue burst', 2, 1,
     printf('largest thread run-queue wait in the second: router %s, API server %s, client %s ms',
-      coalesce(printf('%.0f', router_runq_ms), 'n/a'), coalesce(printf('%.0f', api_runq_ms), 'n/a'),
-      coalesce(printf('%.0f', client_runq_ms), 'n/a')), NULL, NULL, NULL, NULL, NULL
+      iif(router_runq_ms IS NULL, 'n/a', printf('%.0f', router_runq_ms)), iif(api_runq_ms IS NULL, 'n/a', printf('%.0f', api_runq_ms)),
+      iif(client_runq_ms IS NULL, 'n/a', printf('%.0f', client_runq_ms))), NULL, NULL, NULL, NULL, NULL
   FROM atom_router_health_second WHERE flags GLOB '*run-queue*'
   UNION ALL
   SELECT ts, 'profile_export', 'client send delay', 2, 1,

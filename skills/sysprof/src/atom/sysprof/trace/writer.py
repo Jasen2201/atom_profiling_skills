@@ -131,6 +131,7 @@ class TraceWriter:
         self._begin_tail: dict[tuple[int, int], bytes] = {}  # (name iid, track) -> a begin's TrackEvent tail
         self._end_te: dict[int, bytes] = {}  # track -> a SLICE_END's TrackEvent
         self._ann_head: dict[int, bytes] = {}  # annotation name iid -> its name_iid field
+        self.shift_ns = 0  # added to every event's timestamp (a node's clock offset, while its data is written)
 
     # -- framing -------------------------------------------------------------
     def _write(self, pkt: pb.TracePacket) -> None:
@@ -237,7 +238,7 @@ class TraceWriter:
     def _event(self, ts: int, track: int, typ: int) -> tuple[pb.TracePacket, pb.TrackEvent]:
         p = pb.TracePacket()
         p.trusted_packet_sequence_id = _SEQ
-        p.timestamp = ts
+        p.timestamp = ts + self.shift_ns
         if self._first:
             p.sequence_flags = _CLEARED
             p.first_packet_on_sequence = True
@@ -276,12 +277,12 @@ class TraceWriter:
 
     def _fast_te(self, te: bytes, ts: int) -> bytes:
         """The TracePacket bytes upb writes for a TrackEvent on sequence 1, not its first packet."""
-        data = b"\x40" + _uvarint(ts) + b"\x50\x01\x5a" + _uvarint(len(te)) + te + b"\x68\x02"
+        data = b"\x40" + _uvarint(ts + self.shift_ns) + b"\x50\x01\x5a" + _uvarint(len(te)) + te + b"\x68\x02"
         return b"\x0a" + _uvarint(len(data)) + data
 
     def counter(self, track: int, ts: int, value: float) -> None:
         t = type(value)
-        if not self._first and 0 <= ts < _U64 and 0 <= track < _U64 and (t is int or t is float):
+        if not self._first and 0 <= ts + self.shift_ns < _U64 and 0 <= track < _U64 and (t is int or t is float):
             if t is float:
                 val = b"\xe1\x02" + _DOUBLE(value)  # double_counter_value (44)
             else:
@@ -321,8 +322,8 @@ class TraceWriter:
     def _fast_slice(self, track: int, ts: int, dur: int, name: str, args) -> bool:
         """slice() as bytes when its name and arg names are interned (no interned data); False: not taken."""
         iid = self._names.get(name)
-        end = ts + max(dur, 0)
-        if iid is None or not (0 <= ts < _U64 and end < _U64 and 0 < track < 1 << 63):
+        end = ts + max(dur, 0) + self.shift_ns
+        if iid is None or not (0 <= ts + self.shift_ns < _U64 and end < _U64 and 0 < track < 1 << 63):
             return False
         tail = self._begin_tail.get((iid, track))
         if tail is None:
@@ -353,7 +354,7 @@ class TraceWriter:
     def _slice_end(self, ts: int, track: int) -> None:
         """A TYPE_SLICE_END packet in the bytes upb writes for it (half of all packets)."""
         te = _END_TE + _varint(track)
-        data = b"\x40" + _varint(ts) + _END_SEQ + bytes((len(te),)) + te + _END_FLAGS
+        data = b"\x40" + _varint(ts + self.shift_ns) + _END_SEQ + bytes((len(te),)) + te + _END_FLAGS
         self._f.write(b"\x0a" + bytes((len(data),)) + data)
         self.packets += 1
 

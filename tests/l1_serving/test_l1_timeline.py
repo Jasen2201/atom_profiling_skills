@@ -288,3 +288,10 @@ def test_failures_are_null_without_their_log_and_kv_null_when_aggregated(tmp_pat
 def test_an_aiperf_log_without_the_phase_complete_line_fails(tmp_path):
     with pytest.raises(ValueError, match="no `Phase profiling complete` line"):
         failure_run(tmp_path, "pd", [("--aiperf-log", "aiperf.log", AIPERF_LOG.splitlines()[0])])
+
+
+def test_the_aiperf_0_12_phase_wording_counts_too(tmp_path):
+    log = AIPERF_LOG.replace("Phase warmup complete", "Phase warmup (warmup) complete").replace(
+        "Phase profiling complete", "Phase profiling (profiling) complete")
+    _, out = failure_run(tmp_path, "pd", [("--aiperf-log", "aiperf.log", log)])
+    assert out["e2e"]["failures"]["cancelled"] == 1234

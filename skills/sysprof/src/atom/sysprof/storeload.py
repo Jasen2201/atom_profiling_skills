@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Store-load path per request, from the producer's ``p/server.log`` (stdlib only).
+"""Store-load path per request, from the producer's log (``RunSource.log``, stdlib only).
 
 The trace's spans cannot see a load from its queueing at the head to its data being
 ready on a stage: no span covers a load thread's whole load, and the head's dispatch
@@ -27,7 +27,9 @@ place, other.
 
 ``summarize`` returns {"status": "measured", ...} or {"status": "not measured",
 "reason": ...}; ``summary_args`` flattens it into instant args for an importer
-(``write_summary``), which ``atom.storeload`` reads back.
+(``write_summary``), which ``atom.storeload`` reads back. Lines without windows /
+get_ms / unpack_ms (the dense and hybrid connectors' format) give the load count and
+total time only: their split is not measured (``split_status``), never read as 0.
 
     python -m atom.sysprof.storeload RUN --point P [--skip-s 300] [--json]
     python -m atom.sysprof.storeload RUN --window-from E0 --window-to E1
@@ -36,7 +38,6 @@ place, other.
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import json
 import math
 import re
@@ -45,7 +46,6 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 MARK = "[OFFLOAD-LOAD-PROF]"
-_TS = re.compile(r"^\[[\w.]+ (\d\d):(\d\d):(\d\d)\] ")
 _KV = re.compile(r"(\w+)=(\S+)")
 # line field -> (row key, type); fields an engine does not log stay absent
 _FIELDS = {
@@ -68,7 +68,7 @@ def fields() -> dict[str, tuple[str, type]]:
     extra = {k: (v[0], FIELD_TYPES[v[1]]) for k, v in overlay_logs("storeload").get("fields", {}).items()}
     return {**_FIELDS, **extra}
 _WORKERS = re.compile(r"worker rank=(\d+) world=(\d+):.* load_workers=(\d+)")
-_RUN_START = re.compile(r"-(\d{14})$")
+_SPLIT = ("windows", "get", "unpack")  # the kv_store worker's fields; the dense / hybrid formats lack them
 SLOT_WAIT_BINS_MS = (
     0.0,
     0.01,
@@ -77,71 +77,35 @@ SLOT_WAIT_BINS_MS = (
 )  # slot-wait bins for the staged share of 1-window loads
 
 
-def run_day(run: Path) -> tuple[float, float] | None:
-    """(midnight UTC of the run's start day, the start) from the run dir's -YYYYmmddHHMMSS suffix."""
-    m = _RUN_START.search(run.name)
-    if not m:
-        return None
-    start = dt.datetime.strptime(m.group(1), "%Y%m%d%H%M%S").replace(tzinfo=dt.UTC)
-    day = dt.datetime.combine(start.date(), dt.time(), tzinfo=dt.UTC)
-    return day.timestamp(), start.timestamp()
-
-
 def point_window(run: Path, point: str) -> tuple[float, float]:
-    """A kit point's window (point.json window_utc) as epoch seconds."""
-    pj = json.loads((run / "points" / point / "point.json").read_text())
-    day, start = run_day(run) or (None, None)
-    if day is None:
-        raise ValueError(f"cannot read the run start from {run.name}")
-    out: list[float] = []
-    for x in pj["window_utc"]:
-        h, m, s = (int(v) for v in x.split(":"))
-        t = day + h * 3600 + m * 60 + s
-        while t < start or (out and t < out[-1]):
-            t += 86400
-        out.append(t)
-    return out[0], out[1]
+    """A point's window (epoch s) through the run's source: a skill run's sysprof-point.json, a kit run's
+    point.json."""
+    from atom.sysprof.runsrc import open_run
+
+    return open_run(run).window(point)
 
 
-def read_loads(log: Path, day: float, start: float, t0: float, t1: float) -> dict:
-    """The [OFFLOAD-LOAD-PROF] rows logged in [t0, t1] (the log clock: UTC time of day,
-    the date stepped where it wraps), and the load workers per rank the worker logged.
-    """
-    rows, workers, world, prev = [], {}, None, None
+def parse_loads(pairs, t0: float, t1: float) -> dict:
+    """The rows of the (epoch, line) pairs' load lines in [t0, t1], and the load workers per rank."""
+    rows, workers, world = [], {}, None
     fmap = fields()
-    with log.open(errors="replace") as f:
-        for line in f:
-            if MARK not in line and "load_workers=" not in line:
-                continue
-            g = _TS.match(line)
-            if not g:
-                continue
-            sod = int(g.group(1)) * 3600 + int(g.group(2)) * 60 + int(g.group(3))
-            if (
-                prev is None
-                and day + sod < start - 3600
-                or prev is not None
-                and sod < prev - 43200
-            ):
-                day += 86400
-            prev = sod
-            if MARK not in line:
-                w = _WORKERS.search(line)
-                if w:
-                    workers[int(w.group(1))], world = int(w.group(3)), int(w.group(2))
-                continue
-            t = day + sod
-            if not t0 <= t <= t1:
-                continue
-            r: dict = {"t": t}
-            try:
-                for k, v in _KV.findall(line[line.index(MARK) :]):
-                    if k in fmap:
-                        r[fmap[k][0]] = fmap[k][1](v)
-            except ValueError:
-                continue  # a torn line
-            if {"rank", "req", "status", "total"} <= r.keys():
-                rows.append(r)
+    for t, line in pairs:
+        if MARK not in line:
+            w = _WORKERS.search(line)
+            if w:
+                workers[int(w.group(1))], world = int(w.group(3)), int(w.group(2))
+            continue
+        if not t0 <= t <= t1:
+            continue
+        r: dict = {"t": t}
+        try:
+            for k, v in _KV.findall(line[line.index(MARK) :]):
+                if k in fmap:
+                    r[fmap[k][0]] = fmap[k][1](v)
+        except ValueError:
+            continue  # a torn line
+        if {"rank", "req", "status", "total"} <= r.keys():
+            rows.append(r)
     return {"rows": rows, "workers": workers, "world": world}
 
 
@@ -183,6 +147,8 @@ def summarize(data: dict, window_s: float, threads: int | None = None) -> dict:
     wk = set(data["workers"].values())
     threads = threads or (wk.pop() if len(wk) == 1 else None)
     sw = any("slot_wait" in r for r in st)  # not logged: its time stays in other
+    miss = sorted({k for r in st for k in _SPLIT if k not in r})  # before the defaults below fill them
+    split = not miss
     for r in st:
         for k in ("get", "unpack", "windows", "inplace", "slot_wait"):
             r.setdefault(k, 0)
@@ -204,9 +170,15 @@ def summarize(data: dict, window_s: float, threads: int | None = None) -> dict:
             **{k: _stat([r[k] for r in sp]) for k in ("d2g", "W", "E")},
         },
     }
+    if not split:  # total_ms alone: a split of 0 get / 0 unpack would be made up
+        out["split_status"] = (f"not measured: the [OFFLOAD-LOAD-PROF] lines log no {' / '.join(miss)} (a dense or "
+                               "hybrid Store connector's format): only the load count and total_ms are read")
+        out["per_load_ms"] = {k: v for k, v in out["per_load_ms"].items() if k in ("total", "d2g", "W", "E")}
+        out["one_window"] = {"share": None, "staged_unpack_ms": _stat([]), "in_place_unpack_ms": _stat([]),
+                             "staged_share_by_slot_wait_ms": []}
     # one-window loads: the staged copy against the in-place unpack, and what precedes a staged one
-    one = [r for r in st if r["windows"] == 1]
-    out["one_window"] = {
+    one = [r for r in st if r["windows"] == 1] if split else []
+    out["one_window"] = out.get("one_window") or {
         "share": len(one) / len(st),
         "staged_unpack_ms": _stat([r["unpack"] for r in one if r["inplace"] == 0]),
         "in_place_unpack_ms": _stat([r["unpack"] for r in one if r["inplace"] == 1]),
@@ -240,18 +212,18 @@ def summarize(data: dict, window_s: float, threads: int | None = None) -> dict:
             "loads_per_s": len(v) / window_s,
             "W_ms": _mean(r["W"] for r in v if "W" in r),
             "slot_wait_ms": _mean(r["slot_wait"] for r in v),
-            "get_ms": _mean(r["get"] for r in v),
-            "unpack_ms": _mean(r["unpack"] for r in v),
+            "get_ms": _mean(r["get"] for r in v) if split else None,
+            "unpack_ms": _mean(r["unpack"] for r in v) if split else None,
             "total_ms": busy / len(v),
             "thread_busy": busy / 1000 / window_s / threads if threads else None,
-            "busy_split": {k: x / busy for k, x in part.items()} if busy else {},
+            "busy_split": {k: x / busy for k, x in part.items()} if busy and split else {},
             "staged_window_share": (
                 1 - sum(r["inplace"] for r in v) / rw if rw else None
             ),
         }
     out["per_rank"] = per_rank
     s = sum(tot.values())
-    out["thread_busy_split"] = {k: x / s for k, x in tot.items()} if s else {}
+    out["thread_busy_split"] = {k: x / s for k, x in tot.items()} if s and split else {}
     # per request: every rank logged it
     by = defaultdict(list)
     for r in sp:
@@ -298,6 +270,8 @@ def summary_args(s: dict) -> dict[str, float | int | str]:
     a: dict[str, float | int | str] = {"status": s["status"]}
     if s.get("reason"):
         a["reason"] = s["reason"]
+    if s.get("split_status"):
+        a["split_status"] = s["split_status"]
     if s["status"] != "measured":
         return a
 
@@ -310,7 +284,7 @@ def summary_args(s: dict) -> dict[str, float | int | str]:
     put("load_threads_per_rank", s["load_threads_per_rank"])
     put("staged_window_share", s["staged_window_share"])
     for k in ("W", "slot_wait", "get", "unpack", "total"):
-        put(f"load_{k}_ms_mean", s["per_load_ms"][k]["mean"])
+        put(f"load_{k}_ms_mean", (s["per_load_ms"].get(k) or {}).get("mean"))
     o = s["one_window"]
     for k in ("staged_unpack_ms", "in_place_unpack_ms"):
         for q in ("n", "mean", "p50", "p90"):
@@ -352,18 +326,22 @@ def write_summary(w, parent: int, ts_ns: int, s: dict) -> None:
     )
 
 
-def analyze(run: Path, t0: float, t1: float, threads: int | None = None) -> dict:
-    """summarize() of run/p/server.log over [t0, t1]."""
-    log = run / "p" / "server.log"
-    days = run_day(run)
-    if not log.exists() or days is None:
-        return {
-            "status": "not measured",
-            "reason": (
-                f"no {log}" if days else f"no run start in the run dir name {run.name}"
-            ),
-        }
-    return summarize(read_loads(log, days[0], days[1], t0, t1), t1 - t0, threads)
+def analyze(run: Path, t0: float, t1: float, threads: int | None = None, point: str | None = None) -> dict:
+    """summarize() of the run's producer log (its RunSource: a kit run's p/server.log, a skill run's prefill log
+    over ``point``) over [t0, t1]."""
+    from atom.sysprof.runsrc import open_run
+
+    return analyze_log(open_run(run).log("prefill", point), t0, t1, threads)
+
+
+def analyze_log(log, t0: float, t1: float, threads: int | None = None) -> dict:
+    """summarize() of a producer log on its own clock (a runsrc.LogSlice) over [t0, t1]."""
+    if log is None:
+        return {"status": "not measured", "reason": "no producer log"}
+    if log.fmt != "atom":
+        return {"status": "not measured", "reason": f"{log.path.name}: {log.fmt} format: not parsed"}
+    with log.path.open(errors="replace") as f:
+        return summarize(parse_loads(log.stamped(f, (MARK, "load_workers=")), t0, t1), t1 - t0, threads)
 
 
 def _fmt(x, d=1) -> str:
@@ -374,9 +352,11 @@ def render(s: dict) -> str:
     if s["status"] != "measured":
         return f"Store load: not measured ({s['reason']})"
     o, L = [], s.get("request", {})
+    sw = s["staged_window_share"]
     o.append(
         f"Store load (server.log), {s['window_s']:.0f} s, {s['rank_loads']:,} rank-loads, "
-        f"{s['load_threads_per_rank']} load threads a rank; staged windows {_fmt(100 * (s['staged_window_share'] or 0))}%"
+        f"{s['load_threads_per_rank']} load threads a rank; staged windows "
+        + ("not measured (no windows logged)" if sw is None else f"{_fmt(100 * sw)}%")
     )
     if L.get("status") == "measured":
         c = L["critical_split_ms"]
@@ -394,8 +374,8 @@ def render(s: dict) -> str:
         o.append(f"per request: not measured ({L.get('reason')})")
     b = s["thread_busy_split"]
     o.append(
-        "load-thread busy time: "
-        + ", ".join(f"{k} {x:.1%}" for k, x in sorted(b.items(), key=lambda kv: -kv[1]))
+        "load-thread busy time: "  # no split from lines without get / unpack / windows: its status, never 0
+        + (s.get("split_status") or ", ".join(f"{k} {x:.1%}" for k, x in sorted(b.items(), key=lambda kv: -kv[1])))
     )
     ow = s["one_window"]
     o.append(
@@ -423,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("run", type=Path)
     ap.add_argument(
-        "--point", help="kit point dir under RUN/points (its point.json window)"
+        "--point", help="the run's point (RUN/points/<P>: its window, sysprof-point.json or a kit's point.json)"
     )
     ap.add_argument("--window-from", type=float)
     ap.add_argument("--window-to", type=float)
@@ -446,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
         t0, t1 = a.window_from, a.window_to
     else:
         ap.error("give --point or --window-from / --window-to")
-    s = analyze(a.run, t0 + a.skip_s, t1, a.threads)
+    s = analyze(a.run, t0 + a.skip_s, t1, a.threads, a.point)
     s["window"] = [t0 + a.skip_s, t1]
     print(json.dumps(s, indent=1, default=str) if a.json else render(s))
     return 0

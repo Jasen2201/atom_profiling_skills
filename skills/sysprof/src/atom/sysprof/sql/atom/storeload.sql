@@ -198,7 +198,8 @@ SELECT substr(a.key, 7) AS key, coalesce(a.real_value, a.int_value) AS value, a.
 FROM slice s JOIN args a USING (arg_set_id)
 WHERE s.name = 'store load summary' AND a.key GLOB 'debug.*';
 
--- Per part: measured or not, and why.
+-- Per part: measured or not, and why; an overlay part (a site's names, atom_overlay_pattern) only where its base
+-- part has data (sampled load threads; load starts).
 CREATE PERFETTO TABLE atom_storeload_status(part STRING, status STRING, reason STRING) AS
 WITH lg AS (SELECT max(iif(key = 'status', text, NULL)) AS st, max(iif(key = 'reason', text, NULL)) AS why,
               max(iif(key = 'request_status', text, NULL)) AS rst, max(iif(key = 'request_reason', text, NULL)) AS rwhy
@@ -226,8 +227,24 @@ UNION ALL
 SELECT 'head dispatch (spans)',
   iif((SELECT count(*) FROM _atom_sl_head WHERE name = 'dispatch.load_fanout') > 0, 'measured', 'not measured'),
   CASE WHEN (SELECT count(*) FROM atom_span WHERE role = 'pp_head') = 0 THEN 'no PP head spans in the window'
-    WHEN (SELECT count(*) FROM _atom_sl_head WHERE name = 'dispatch.load_fanout') = 0 THEN 'no dispatch.load_fanout on the head (no Store loads published)'
-  END;
+    WHEN (SELECT count(*) FROM _atom_sl_head WHERE name = 'dispatch.load_fanout') = 0
+      THEN 'no dispatch.load_fanout on the head: no Store loads published, or no such span on this build (ATOM main '
+        || 'sends loads with the batch metadata; a site adds its fan-out through ATOM_SYSPROF_SPANS_EXTRA)'
+  END
+UNION ALL
+SELECT 'slot wait: a site''s wait helper (overlay)',
+  iif(EXISTS (SELECT 1 FROM atom_overlay_pattern WHERE module = 'storeload' AND kind = 'slot wait'), 'measured', 'not measured'),
+  iif(EXISTS (SELECT 1 FROM atom_overlay_pattern WHERE module = 'storeload' AND kind = 'slot wait'), NULL,
+      'no overlay on this engine build: slot wait counts ATOM main''s waits only (SlotPool.acquire, Event.synchronize, '
+      || 'Event.query); a site''s own wait helper needs an atom_overlay_pattern (storeload, slot wait) row')
+WHERE EXISTS (SELECT 1 FROM _atom_sl_sample)
+UNION ALL
+SELECT 'loads sent ahead (overlay)',
+  iif(EXISTS (SELECT 1 FROM atom_overlay_pattern WHERE module = 'storeload' AND kind = 'ahead thread'), 'measured', 'not measured'),
+  iif(EXISTS (SELECT 1 FROM atom_overlay_pattern WHERE module = 'storeload' AND kind = 'ahead thread'), NULL,
+      'no overlay on this engine build: no atom_overlay_pattern (storeload, ahead thread) names the thread that sends '
+      || 'loads ahead (ATOM main sends them with the batch metadata), so publish -> start is not split')
+WHERE EXISTS (SELECT 1 FROM atom_span WHERE role = 'runner' AND name = 'kv.start_load' AND stage IS NOT NULL);
 
 -- The headline numbers in one table (card / verdict rows): item, value, unit, note.
 CREATE PERFETTO TABLE atom_storeload_summary(ord LONG, item STRING, value DOUBLE, unit STRING, note STRING) AS
@@ -245,6 +262,8 @@ UNION ALL SELECT 6, 'staged share of windows', (SELECT value FROM lg WHERE key =
 UNION ALL SELECT 10, 'load threads busy (all stages, mean a stage)', (SELECT busy_threads FROM b), 'threads', 'stack samples'
 UNION ALL SELECT 11, 'busy: fence on the forward stream', (SELECT fence FROM b), 'share of busy', 'staged unpack''s fence'
 UNION ALL SELECT 12, 'busy: slot wait', (SELECT slot_wait FROM b), 'share of busy', 'a queued unpack''s event or a free slot'
+  || iif(EXISTS (SELECT 1 FROM atom_overlay_pattern WHERE module = 'storeload' AND kind = 'slot wait'), '',
+         '; ATOM main''s waits only (no overlay on this engine build)')
 UNION ALL SELECT 13, 'busy: get', (SELECT get FROM b), 'share of busy', NULL
 UNION ALL SELECT 14, 'busy: host work off-CPU', (SELECT host_offcpu FROM b), 'share of busy', 'GIL, run queue or a driver lock'
 UNION ALL SELECT 15, 'busy (server.log): staged unpack', (SELECT value FROM lg WHERE key = 'busy_split_unpack_staged'), 'share of busy',

@@ -18,7 +18,8 @@
 --   runner still inside forward i-1, its send waiting on the next stage), runner host
 --   (not waiting for an RPC), or the runner waiting for the head's next RPC
 --   (rpc.dequeue.wait), that time by the head main thread's state: idle
---   (loop.idle_wait), reply (dispatch.reply_wait), GC, busy. Head share = the busy
+--   (loop.idle_wait), reply (dispatch.reply_wait; on ATOM main, which waits inside call_func, the
+--   tail of each dispatch.rpc after its last child), GC, busy. Head share = the busy
 --   time, GC included, after the head's last idle / reply span that ended before the
 --   runner's wait did (the head had work to dispatch and was busy with it while the
 --   stage-0 GPU idled), in points (x 100) of the window's wall; the replay finds less idle
@@ -249,7 +250,9 @@ SELECT id, ts, dur, f1_prev, src_prev FROM atom_hr_gap WHERE dur > 5000000;
 CREATE PERFETTO INDEX _atom_hr_gap5_id ON _atom_hr_gap5(id);
 
 -- The head main thread's slices from 10 s before the window, each with its loop phase (the
--- depth-1 span over it, or the top-level span itself).
+-- depth-1 span over it, or the top-level span itself). Without dispatch.reply_wait spans (ATOM main
+-- waits for the reply inside call_func) the tail after its last child of each dispatch.rpc that waits
+-- (arg wait; every one without it) is a child row 'dispatch.rpc (reply wait)' (id + 2^40): the reply.
 CREATE PERFETTO TABLE _atom_hr_hs(id LONG, ts LONG, dur LONG, name STRING, depth LONG, parent_id LONG, phase STRING) AS
 WITH s AS (
   SELECT s.id, s.ts, s.dur, s.name, s.depth, s.parent_id,
@@ -257,19 +260,32 @@ WITH s AS (
   FROM slice s, atom_window w
   WHERE s.track_id IN (SELECT id FROM thread_track WHERE utid = (SELECT utid FROM atom_hr_head))
     AND s.dur >= 0 AND s.ts < w.ts_end AND s.ts + s.dur > w.ts - 10000000000
+),
+hs AS MATERIALIZED (
+  SELECT s.id, s.ts, s.dur, s.name, s.depth, s.parent_id, iif(s.depth = 0, s.name, p.name) AS phase
+  FROM s LEFT JOIN slice p ON p.id = s.d1
+),
+kid_end AS MATERIALIZED (SELECT parent_id AS id, max(ts + dur) AS te FROM hs WHERE parent_id IS NOT NULL GROUP BY parent_id),
+tail AS (
+  SELECT r.id + 1099511627776 AS id, coalesce(k.te, r.ts) AS ts, r.ts + r.dur AS te, r.depth + 1 AS depth,
+    r.id AS parent_id, r.phase
+  FROM hs r JOIN slice sl USING (id) LEFT JOIN kid_end k USING (id)
+  WHERE r.name = 'dispatch.rpc' AND coalesce(EXTRACT_ARG(sl.arg_set_id, 'debug.wait'), 1) = 1
+    AND NOT EXISTS (SELECT 1 FROM slice WHERE name = 'dispatch.reply_wait')
 )
-SELECT s.id, s.ts, s.dur, s.name, s.depth, s.parent_id, iif(s.depth = 0, s.name, p.name) AS phase
-FROM s LEFT JOIN slice p ON p.id = s.d1
-ORDER BY s.id;
+SELECT id, ts, dur, name, depth, parent_id, phase FROM hs
+UNION ALL
+SELECT id, ts, te - ts, 'dispatch.rpc (reply wait)', depth, parent_id, phase FROM tail WHERE te > ts
+ORDER BY id;
 
 CREATE PERFETTO INDEX _atom_hr_hs_id ON _atom_hr_hs(id);
 
--- Head states: idle (outermost loop.idle_wait), reply (dispatch.reply_wait), GC.
+-- Head states: idle (outermost loop.idle_wait), reply (dispatch.reply_wait or its stand-in), GC.
 CREATE PERFETTO TABLE _atom_hr_hidle(id LONG, ts LONG, dur LONG) AS
 SELECT s.id, s.ts, s.dur FROM _atom_hr_hs s LEFT JOIN _atom_hr_hs p ON p.id = s.parent_id
 WHERE s.name = 'loop.idle_wait' AND s.dur > 0 AND coalesce(p.name, '') != 'loop.idle_wait';
 CREATE PERFETTO TABLE _atom_hr_hreply(id LONG, ts LONG, dur LONG) AS
-SELECT id, ts, dur FROM _atom_hr_hs WHERE name = 'dispatch.reply_wait' AND dur > 0;
+SELECT id, ts, dur FROM _atom_hr_hs WHERE name IN ('dispatch.reply_wait', 'dispatch.rpc (reply wait)') AND dur > 0;
 CREATE PERFETTO TABLE _atom_hr_hgc(id LONG, ts LONG, dur LONG) AS
 SELECT id, ts, dur FROM _atom_hr_hs WHERE name GLOB 'gc.gen*' AND dur > 0;
 
@@ -350,10 +366,11 @@ ovp AS (SELECT ov.sid, ov.d, s.name, s.phase, s.parent_id FROM ov JOIN _atom_hr_
 kid AS (SELECT parent_id AS sid, sum(d) AS d FROM ovp WHERE parent_id IS NOT NULL GROUP BY parent_id),
 self AS (SELECT o.name, o.phase, o.d - coalesce(k.d, 0) AS d, o.parent_id FROM ovp o LEFT JOIN kid k USING (sid)),
 tot AS (SELECT sum(head_share) AS t FROM atom_hr_gap_split),
-cov AS (SELECT coalesce(sum(d), 0) AS d FROM self WHERE name NOT IN ('loop.idle_wait', 'dispatch.reply_wait'))
+cov AS (SELECT coalesce(sum(d), 0) AS d FROM self
+        WHERE name NOT IN ('loop.idle_wait', 'dispatch.reply_wait', 'dispatch.rpc (reply wait)'))
 SELECT phase, span, share_s, of_share FROM (
   SELECT phase, name AS span, sum(d) / 1e9 AS share_s, sum(d) * 1.0 / nullif((SELECT t FROM tot), 0) AS of_share
-  FROM self WHERE name NOT IN ('loop.idle_wait', 'dispatch.reply_wait') AND d > 0
+  FROM self WHERE name NOT IN ('loop.idle_wait', 'dispatch.reply_wait', 'dispatch.rpc (reply wait)') AND d > 0
   GROUP BY phase, name
   UNION ALL
   SELECT '(outside spans)', '(outside spans)', max(0, (SELECT t FROM tot) - (SELECT d FROM cov)) / 1e9,
@@ -381,7 +398,7 @@ g AS (
   LEFT JOIN inn ON inn.gap = x.id AND inn.rn = 1 LEFT JOIN rw ON rw.gap = x.id
 )
 SELECT runner,
-  CASE WHEN span = 'loop.idle_wait' THEN 'idle' WHEN span = 'dispatch.reply_wait' THEN 'reply'
+  CASE WHEN span = 'loop.idle_wait' THEN 'idle' WHEN span IN ('dispatch.reply_wait', 'dispatch.rpc (reply wait)') THEN 'reply'
        WHEN span GLOB 'gc.gen*' THEN 'gc' ELSE 'busy' END AS head,
   phase, span, count(*) AS gaps, sum(dur) / 1e9 AS gap_s,
   sum(dur) * 1.0 / (SELECT sum(dur) FROM atom_hr_gap_split) AS of_gaps, sum(head_share) / 1e9 AS head_share_s
@@ -549,7 +566,8 @@ inn AS (
 SELECT m.id, m.ts - 5000000 AS ts, 10000000 AS dur,
   CASE WHEN i.name IS NULL THEN '(no span)'
        WHEN i.name = 'loop.idle_wait' THEN iif(m.off_cpu, 'idle wait, off-CPU', 'idle wait, on-CPU')
-       WHEN i.name = 'dispatch.reply_wait' THEN iif(m.off_cpu, 'reply wait, off-CPU', 'reply wait, on-CPU')
+       WHEN i.name IN ('dispatch.reply_wait', 'dispatch.rpc (reply wait)')
+         THEN iif(m.off_cpu, 'reply wait, off-CPU', 'reply wait, on-CPU')
        WHEN m.gc THEN 'busy, GC' WHEN m.off_cpu THEN 'busy, off-CPU' ELSE 'busy, on-CPU' END AS cls,
   m.weight
 FROM _atom_hr_smp m LEFT JOIN inn i ON i.sid = m.id AND i.rn = 1

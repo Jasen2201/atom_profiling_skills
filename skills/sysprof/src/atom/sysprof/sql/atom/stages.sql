@@ -124,7 +124,7 @@ FROM p ORDER BY process, rn;
 -- share of the window. Under the GIL a collection stops every thread of the process.
 CREATE PERFETTO TABLE atom_proc_gc_span(
   upid LONG, process STRING, role STRING, stage LONG, gc DOUBLE, gen0_s DOUBLE, gen1_s DOUBLE, gen2_s DOUBLE,
-  collections LONG, threads LONG
+  collections LONG, threads LONG, gen0_n LONG, gen1_n LONG, gen2_n LONG
 ) AS
 WITH g AS (
   SELECT t.upid, t.utid, sl.name, min(sl.ts + sl.dur, w.ts_end) - max(sl.ts, w.ts) AS d
@@ -133,7 +133,8 @@ WITH g AS (
 )
 SELECT g.upid, p.process, p.role, p.stage, sum(g.d) * 1.0 / (SELECT dur FROM atom_window) AS gc,
   sum(iif(g.name = 'gc.gen0', g.d, 0)) / 1e9 AS gen0_s, sum(iif(g.name = 'gc.gen1', g.d, 0)) / 1e9 AS gen1_s,
-  sum(iif(g.name = 'gc.gen2', g.d, 0)) / 1e9 AS gen2_s, count(*) AS collections, count(DISTINCT g.utid) AS threads
+  sum(iif(g.name = 'gc.gen2', g.d, 0)) / 1e9 AS gen2_s, count(*) AS collections, count(DISTINCT g.utid) AS threads,
+  sum(g.name = 'gc.gen0') AS gen0_n, sum(g.name = 'gc.gen1') AS gen1_n, sum(g.name = 'gc.gen2') AS gen2_n
 FROM g LEFT JOIN atom_process p USING (upid)
 GROUP BY g.upid ORDER BY gc DESC;
 
