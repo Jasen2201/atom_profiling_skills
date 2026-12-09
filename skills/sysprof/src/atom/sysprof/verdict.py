@@ -33,17 +33,17 @@ import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from atom.sysprof import CONTRACT, source_digest
+from atom.sysprof import CONTRACT, decode_index, source_digest
 from atom.sysprof.stagefit import token_budget
 
-VERDICT_VERSION = 4  # the page's rules: bump when a criterion or the role rule changes
+VERDICT_VERSION = 5  # the page's rules: bump when a criterion or the role rule changes
 
 CEILING_TOK_S = 87459.0  # legacy ceiling (readout.py default, 16,384-token steps): the last fallback
 CEILING_FULL_S = 60.0  # full-feed seconds the run's own ceiling needs; else the T1 fit, else the legacy one
 FULL_STEP_TOK = 16384.0
 AVOIDABLE_OK = 0.02  # P8: avoidable compute (draft window rebuild + big prefix losses) per computed token
 ACCOUNT_OK = 0.01  # S2: unexplained, and E-only / n.a. buckets, each at most this share of the limiting GPU's wall
-SEATS = 192
+SEATS = 192  # a decode's seats (max_num_seqs) when the run dir has no launch config (an absent flag: ATOM's default)
 # Per-step intercepts (ms) of PP8 stages 0..7 from the campaign's reference fit
 # (a warm PP8 reference run): the partial-step fixed cost (E) when the run's own fit is poor.
 REF_INTERCEPT_MS = (16.50, 26.55, 24.42, 26.81, 28.42, 29.62, 27.73, 27.06)
@@ -53,7 +53,7 @@ HEAD_SHARE_OK = 1.5  # P10: head share, points of the stage-0 GPU's wall
 HEAD_GIL_OFF = 0.10  # P11: the head main thread busy but off CPU, share of its samples ...
 HEAD_GIL_EXCESS = 0.3  # ... with another head thread on CPU this much above the base rate
 HEAD_BLOCKS_OK = 0.25  # P12: block accounting (allocate, publish, free) share of the head main thread's wall
-# The decode's CUDA-graph batch sizes (D_CG): a step at N rows replays the next size up.
+# The decode's CUDA-graph batch sizes (D_CG) without a launch config: a step at N rows replays the next size up.
 D_CG = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 52,
         56, 60, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192)
 DEGRADED_HIT = 0.5  # a 'degraded' hand-off minute: decode holds under half the prefix ...
@@ -64,6 +64,9 @@ ERRORS_OK = 1e-4  # failed requests per request
 EVICTED_OK = 0.01  # V1: a GPU process's queues evicted by the KFD at most this share of the window
 KFD_SAMPLED_OK = 0.9  # V1: a node counts as recorded when its kfd sampler read GPU processes this share of the window
 BUSY_VS_F = 0.9  # V2: GPU busy % below this x the device compute share = the GPU idled inside the forward (healthy >= 1.03)
+# D4 with decode spans: the TP workers' wait for the next step, a share of the step (1:1 step time; overlapping
+# schedule / postprocess with the forward leaves only the step's hand-off, well under 1% of a decode step)
+DECODE_HOST_GAP_OK = 0.01
 # T11: in a closed loop the limiting role is whoever is really full
 SEATS_FULL = 0.6  # a decode tier below this share of its seats, D6 passing, cannot bind
 SPARE_FULL = 0.10  # the producer is full within this share of its full rate (ceiling x full-feed F) ...
@@ -133,7 +136,10 @@ class Verdict:
     producer_clock: list = field(default_factory=list)
     stagefit: dict = field(default_factory=dict)
     quantiles: dict = field(default_factory=dict)
-    decode_index: dict = field(default_factory=dict)
+    decode_index: dict = field(default_factory=dict)  # D6 vs the reference, nodes whose config matches it
+    decode_peers: dict = field(default_factory=dict)  # D6 vs the run's other decodes (decode_index.peer_index)
+    decode_ref_why: dict = field(default_factory=dict)  # node -> why it is not compared with the reference
+    decode_ref_loaded: bool = False  # a decode reference was read
     decode_ref_beta: float | None = None
     notes: list[str] = field(default_factory=list)
     health: dict = field(default_factory=dict)  # atom.health: GPU process evictions, node memory
@@ -157,8 +163,8 @@ def _rows(tp, sql: str) -> list[dict]:
     return [dict(r.__dict__) for r in tp.query(sql)]
 
 
-def _cg_bucket(n: float) -> int:
-    return D_CG[min(bisect.bisect_left(D_CG, n), len(D_CG) - 1)]
+def _cg_bucket(n: float, sizes: tuple = D_CG) -> int:
+    return sizes[min(bisect.bisect_left(sizes, n), len(sizes) - 1)]
 
 
 # -- producer -------------------------------------------------------------------------------
@@ -547,6 +553,9 @@ def _decode(tp, v: Verdict) -> None:
     for r in _rows(tp, "SELECT * FROM atom_v_gpu_busy WHERE node GLOB 'D*'"):
         busy.setdefault(r["node"], []).append(r["busy_pct"])
     for node in sorted({r["node"] for r in rows}):
+        cfg = decode_index.decode_config(v.run, node)
+        seats = int(cfg["seats"]) if cfg else SEATS
+        cg = tuple(sorted({int(x) for x in re.findall(r"\d+", cfg["graph_sizes"])})) if cfg else D_CG
         rr = [r for r in rows if r["node"] == node]
         steps = sum(r["steps"] for r in rr)
         dt = sum(r["dt"] for r in rr)
@@ -556,14 +565,14 @@ def _decode(tp, v: Verdict) -> None:
         nr = [r for r in rr if r["N"] is not None]
         sn = sum(r["steps"] for r in nr)
         nw = sum(r["N"] * r["steps"] for r in nr) / sn
-        pad = sum((_cg_bucket(r["N"]) - r["N"]) * r["steps"] for r in nr) / sn
+        pad = sum((_cg_bucket(r["N"], cg) - r["N"]) * r["steps"] for r in nr) / sn
         run = sum((r["running"] or 0) * r["dt"] for r in rr) / dt
         wkv = sum((r["waiting_kv"] or 0) * r["dt"] for r in rr) / dt
         res = sum(((r["running"] or 0) + (r["waiting"] or 0) + (r["waiting_kv"] or 0)) * r["dt"] for r in rr) / dt
         b = busy.get(node, [])
         v.decode.append({
             "node": node, "busy_pct": sum(b) / len(b) if b else None, "busy_min_pct": min(b) if b else None,
-            "steps_per_s": steps / dt, "N": nw, "running": run, "seats_used": run / SEATS,
+            "steps_per_s": steps / dt, "N": nw, "running": run, "seats": seats, "seats_used": run / seats, "config": cfg,
             "parked": wkv, "resident": res, "parked_share": wkv / res if res else None,
             "wall_ms": wall, "fwd_ms": fwd, "gap_ms": wall - fwd, "gap_share": (wall - fwd) / wall,
             "us_per_seq_step": wall / nw * 1000 if nw else None,
@@ -1025,14 +1034,16 @@ def _kit_point(tp, v: Verdict) -> dict:
 
 
 def _fill(v: Verdict, pj: dict, ceiling: float) -> None:
-    """T11's inputs: the producer's spare (vs its full rate) and queue share of the client TTFT, the decode seats and D6,
-    and how far each side is from full (producer: full rate / computed; decode: the nearest-full node's tok/s at N_FULL over now)."""
+    """T11's inputs: the producer's spare (vs its full rate) and queue share of the client TTFT, the decode seats and D6
+    against the run's other decodes (D6 against the reference alone never lets the decode bind), and how far each side
+    is from full (producer: full rate / computed; decode: the nearest-full node's tok/s at _n_full over now)."""
     p, t = v.producer, v.ttft
     seats = [d["seats_used"] for d in v.decode]
     rate = v.ceiling["full_rate"]
     spare = 1 - p["computed_tok_s"] / rate
     qx = t["segments"][PQ] / t["client_mean_s"] if t else None
-    slow = sorted(n for n, ix in v.decode_index.items() if ix.get("slow"))
+    slow = sorted(n for n, ix in v.decode_peers.items() if ix.get("slow"))
+    ref_only = sorted(n for n, ix in v.decode_index.items() if ix.get("slow") and n not in slow)
     # the backlog (pre-T11 rule) stays a signal: raising C on a producer that holds the queue only grows it
     full = [s for s, ok in ((f"spare <= {SPARE_FULL:g}", spare <= SPARE_FULL),
                             (f"queue > {QUEUE_FULL_X:g} x TTFT", qx is not None and qx > QUEUE_FULL_X),
@@ -1040,7 +1051,7 @@ def _fill(v: Verdict, pj: dict, ceiling: float) -> None:
     hd = {}
     for d in v.decode:
         if d["beta_ms_per_row"] and d["N"]:
-            n = max(N_FULL, d["N"])
+            n = max(_n_full(d), d["N"])
             hd[d["node"]] = (n / (d["wall_ms"] + d["beta_ms_per_row"] * (n - d["N"]))) / (d["N"] / d["wall_ms"])
     h = {"producer": rate / p["computed_tok_s"] if p["computed_tok_s"] else None, "decode": min(hd.values()) if hd else None}
     can = bool(seats) and (max(seats) >= SEATS_FULL or bool(slow))
@@ -1055,7 +1066,9 @@ def _fill(v: Verdict, pj: dict, ceiling: float) -> None:
               "full_rate_scaled_E": scaled or None,
               "producer_spare_scaled_E": 1 - p["computed_tok_s"] / scaled if scaled else None,
               "producer_queue_x_ttft": qx, "producer_full": full,
-              "decode_seats": [min(seats), max(seats)] if seats else None, "d6_fail": slow, "d6_measured": bool(v.decode_index),
+              "decode_seats": [min(seats), max(seats)] if seats else None, "d6_fail": slow, "d6_ref_only": ref_only,
+              "d6_measured": any("index" in x for x in v.decode_peers.values()) or bool(v.decode_index),
+              "d6_peers_judged": any("index" in x for x in v.decode_peers.values()),
               "decode_can_bind": can, "headroom": h, "both_full": both,
               "fills_first": min((k for k in h if h[k]), key=lambda k: h[k], default=None)}
 
@@ -1083,19 +1096,32 @@ def _fill_text(v: Verdict, ceiling: float) -> tuple[str, str]:
              f"{f['full_rate_scaled_E']:,.0f}, E" if f.get("producer_spare_scaled_E") is not None else "") + ")"
           + (f", queue {t['segments'][PQ]:.2f} s = {f['producer_queue_x_ttft']:.2f} x TTFT {t['client_mean_s']:.2f} s"
              if t else ", no TTFT split: queue vs TTFT not measured") + f", queue >= 50 for {1 - p['demand_time']:.0%} of the window")
-    d6 = ("fails on " + ", ".join(f["d6_fail"])) if f["d6_fail"] else ("passing" if f["d6_measured"] else "not measured")
-    dt = (f"decode seats {f['decode_seats'][0]:.2f}-{f['decode_seats'][1]:.2f} of {SEATS} (N {min(d['N'] for d in v.decode):.0f}-"
-          f"{max(d['N'] for d in v.decode):.0f}), D6 {d6}") if v.decode else "no decode metrics"
+    dt = (f"decode seats {f['decode_seats'][0]:.2f}-{f['decode_seats'][1]:.2f} of {_seats_text(v)} (N "
+          f"{min(d['N'] for d in v.decode):.0f}-{max(d['N'] for d in v.decode):.0f}), D6 {_d6_text(f)}") if v.decode else "no decode metrics"
     return pt, dt
+
+
+def _seats_text(v: Verdict) -> str:
+    """The decodes' seats (max_num_seqs, from their launch config, else SEATS): one number or a range."""
+    lo, hi = min(d["seats"] for d in v.decode), max(d["seats"] for d in v.decode)
+    return f"{lo}" if lo == hi else f"{lo}-{hi}"
+
+
+def _d6_text(f: dict) -> str:
+    """D6 as T11 reads it: failures against the run's other decodes; failures against the reference alone apart."""
+    ref = f"fails against the reference only on {', '.join(f['d6_ref_only'])}: no role of its own" if f["d6_ref_only"] else ""
+    if f["d6_fail"] or f["d6_peers_judged"]:
+        out = (f"fails against its peers on {', '.join(f['d6_fail'])}" if f["d6_fail"] else "passing against its peers")
+        return out + (f" ({ref})" if ref else "")
+    return ref or ("passing against the reference" if f["d6_measured"] else "not measured")
 
 
 def _fill_short(v: Verdict) -> str:
     """A demand page's both fills in one clause and the side that fills first as C rises."""
     f = v.fill
     q = ", queue vs TTFT not measured" if f["producer_queue_x_ttft"] is None else f", queue {f['producer_queue_x_ttft']:.2f} x TTFT"
-    d6 = ("fails on " + ", ".join(f["d6_fail"])) if f["d6_fail"] else ("passing" if f["d6_measured"] else "not measured")
     s = f["decode_seats"]
-    out = f"producer spare {f['producer_spare']:.3f}{q}; " + (f"decode seats {s[0]:.2f}-{s[1]:.2f}, D6 {d6}" if s else "no decode")
+    out = f"producer spare {f['producer_spare']:.3f}{q}; " + (f"decode seats {s[0]:.2f}-{s[1]:.2f}, D6 {_d6_text(f)}" if s else "no decode")
     k, h = f["fills_first"], f["headroom"]
     gap = [o for o, x in h.items() if not x]
     if k and gap:  # one side's headroom unknown: no claim on which fills first
@@ -1156,7 +1182,7 @@ def _binding(v: Verdict, hold: dict, pj: dict, ceiling: float) -> None:
     else:
         f, b = v.fill, p["binding_stage"]
         pt, dt = _fill_text(v, ceiling)
-        cannot = f": cannot bind (seats < {SEATS_FULL:g}, no D6 failure)"
+        cannot = f": cannot bind (seats < {SEATS_FULL:g}, no D6 failure against its peers)"
         if f["decode_can_bind"]:
             can = (f"seats up to {f['decode_seats'][1]:.2f} >= {SEATS_FULL:g}" if f["decode_seats"][1] >= SEATS_FULL
                    else "D6 fails on " + ", ".join(f["d6_fail"]))
@@ -1169,11 +1195,11 @@ def _binding(v: Verdict, hold: dict, pj: dict, ceiling: float) -> None:
             v.binding_role = "decode"
             v.binding_why = (f"decode: {_both_text(v)}; the producer's full signals ({', '.join(f['producer_full'])}) are read as "
                              f"the decode's back-pressure; the decodes run at N {min(d['N'] for d in v.decode):.0f}-"
-                             f"{max(d['N'] for d in v.decode):.0f} / {SEATS} ({can}); {pt}")
+                             f"{max(d['N'] for d in v.decode):.0f} / {_seats_text(v)} ({can}); {pt}")
         elif f["decode_can_bind"]:
             v.binding_role = "decode"
             v.binding_why = (f"decode: the producer is not full and underfed {p['demand_time']:.0%} of the window (queue < 50) while "
-                             f"the decodes run at N {min(d['N'] for d in v.decode):.0f}-{max(d['N'] for d in v.decode):.0f} / {SEATS} "
+                             f"the decodes run at N {min(d['N'] for d in v.decode):.0f}-{max(d['N'] for d in v.decode):.0f} / {_seats_text(v)} "
                              f"({can}); {pt}")
         elif not v.decode:
             v.binding_role, v.unjudged = "demand", f"{v.unjudged}; {NO_DECODE}" if v.unjudged else NO_DECODE
@@ -1509,7 +1535,7 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float) -> None:
         C(Criterion("D2", "decode", n, None, "waits inside collectives <= 2% of forward", None, "kernel-level (out of scope)", "n/a"))
         ps = d["pad_share_E"]
         C(Criterion("D3", "decode", n, None if ps is None else round(ps, 4), "<= 0.01 of wall (upper bound)",
-                    None if ps is None else ps <= 0.01, "atom_v_decode_iv, D_CG, run's fwd-vs-N slope", "E",
+                    None if ps is None else ps <= 0.01, "atom_v_decode_iv, CUDA-graph sizes (launch config, else D_CG), run's fwd-vs-N slope", "E",
                     f"{d['pad_rows']:.1f} padded rows x {d['beta_ms_per_row'] or 0:.3f} ms" + (f"; {d['pad_note']}" if d.get("pad_note") else "")))
         C(Criterion("D4", "decode", n, round(d["gap_share"], 4), "host part of the gap <= 0.005 of wall",
                     True if d["gap_share"] <= 0.005 else None, "atom_v_decode_iv (wall - target forward)", "M",
@@ -1517,16 +1543,7 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float) -> None:
         pk = d["parked_share"]
         C(Criterion("D5", "decode", n, None if pk is None else round(pk, 4), "<= 0.02 of resident seats",
                     None if pk is None else pk <= 0.02, "atom_v_decode_iv (waiting_kv / resident)", "M"))
-        ix = v.decode_index.get(n)
-        if ix:
-            C(Criterion("D6", "decode", n, round(ix["index"], 3), "step time at matched N vs the pooled reference <= 1.03",
-                        not ix["slow"], "atom.decode_bins + decode_index (T10, reference t10/reference.json)",
-                        "M" if ix["matched_share"] >= 0.1 else "D",
-                        f"{ix['excess_ms']:+.1f} ms/step wall ({ix.get('excess_fwd_ms', 0):+.1f} forward) over {ix.get('cells')} 8-row cells "
-                        f"in N 64-128, {ix['matched_share']:.0%} of its steps; above 128 rows the step time depends on the build"))
-        else:
-            C(Criterion("D6", "decode", n, None, "node index vs pooled reference within 3%", None,
-                        "T10: no reference or no steps in N 64-128", "n/a"))
+        C(_d6(v, n))
         ret, held = d.get("retention_s"), d.get("held")
         g90 = hold.get("off_p90_s")
         g90_ax = (hold.get("session") or {}).get("decode_gap_p90_s")
@@ -1636,7 +1653,7 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float) -> None:
     if v.binding_role == "demand" and v.decode:  # both sides have spare: C, not the P:D ratio (S9), is the lever
         C(Criterion("C", "demand", "client", v.fill["concurrency"],
                     f"a side full: producer spare <= {SPARE_FULL:g} or queue > {QUEUE_FULL_X:g} x TTFT; decode seats >= "
-                    f"{SEATS_FULL:g} or a D6 failure", False,
+                    f"{SEATS_FULL:g} or a D6 failure against its peers", False,
                     "point.json conc; computed tok/s vs the full rate, TTFT split, decode running / seats, D6", "M", _fill_short(v)))
     elif p and v.binding_role != "producer":
         spare = v.fill["producer_spare"]
@@ -1644,9 +1661,33 @@ def _criteria(v: Verdict, hold: dict, pj: dict, ceiling: float) -> None:
                     "computed tok/s vs the full rate (the F = 1 ceiling's per-step floor is not spare)", "M",
                     f"{v.fill['producer_spare_ceiling']:.3f} against the F = 1 ceiling {ceiling:,.0f}"))
     elif v.decode:
-        spare = 1 - sum(d["running"] for d in v.decode) / (SEATS * len(v.decode))
+        spare = 1 - sum(d["running"] for d in v.decode) / sum(d["seats"] for d in v.decode)
         C(Criterion("S9", "system", "decode spare seats", round(spare, 3), "<= 0.15 of seats", spare <= 0.15,
                     "atom_v_decode_iv running / seats", "M"))
+
+
+def _d6(v: Verdict, n: str) -> Criterion:
+    """D6 for decode node n: its step time at matched N against the run's other decodes (decode_peers) and against a
+    reference of the same decode config (decode_index); fails when either judged comparison is slow."""
+    pr, ix, why = v.decode_peers.get(n) or {}, v.decode_index.get(n), v.decode_ref_why.get(n)
+    judged = [x for x in (pr if "index" in pr else None, ix) if x]
+
+    def text(x: dict) -> str:
+        return (f"{x['index']:.3f}, {x['excess_ms']:+.1f} ms/step wall ({x['excess_fwd_ms']:+.1f} forward) over {x['cells']} 8-row "
+                f"cells, {x['matched_share']:.0%} of its steps")
+
+    slow = f"; slow, left out: {', '.join(pr['slow_peers'])}" if "index" in pr and pr.get("slow_peers") else ""
+    note = ("against the run's other decodes (" + ", ".join(pr["peers"]) + f"{slow}) at matched N: {text(pr)}" if "index" in pr
+            else f"against the run's other decodes: not judged ({pr.get('why', 'no decode cells')})")
+    why = why or (f"no N cell in {decode_index.MIN_N}-{decode_index.MAX_N} with >= {decode_index.MIN_INTERVALS} intervals "
+                  "that the reference covers" if v.decode_ref_loaded else "no reference")
+    note += f"; against the reference: {text(ix)}" if ix else f"; against the reference: not judged ({why})"
+    return Criterion("D6", "decode", n, round(max(x["index"] for x in judged), 3) if judged else None,
+                     f"step time at matched N <= {decode_index.SLOW_INDEX:g} x the run's other decodes (>= "
+                     f"{decode_index.MIN_PEERS}) and x a reference of the same decode config", not any(x["slow"] for x in judged)
+                     if judged else None, "atom.decode_bins + decode_index (within-run peers; T10 reference when its config matches)",
+                     "n/a" if not judged else "M" if min(x["matched_share"] for x in judged) >= 0.1 else "D",
+                     note + f"; cells in N {decode_index.MIN_N}-{decode_index.MAX_N}: above it the step time depends on the build")
 
 
 def _pacing(own: dict[int, dict], F: dict, v: Verdict) -> dict:
@@ -1699,6 +1740,10 @@ def _spans_read(path: str) -> dict:
             "path": "SELECT * FROM atom_hold_path", "phase": "SELECT * FROM atom_hold_gauge_phase"})
         d["storeload"] = _try_rows(tp, "atom.storeload", {
             "status": "SELECT * FROM atom_storeload_status", "busy": "SELECT * FROM atom_storeload_busy"})
+        d["decode"] = _try_rows(tp, "atom.stages", {
+            "split": "SELECT * FROM atom_loop_split WHERE role IN ('engine_core', 'runner') AND stage IS NULL",
+            "parts": "SELECT utid, name, class, class_share, host_share FROM atom_loop_parts WHERE role = 'engine_core' "
+                     "AND stage IS NULL"})
         d["head"] = _try_rows(tp, "atom.headreplay", {
             "status": "SELECT * FROM atom_head_replay_status", "share": "SELECT * FROM atom_head_share",
             "carry": "SELECT * FROM atom_head_carry",
@@ -1780,6 +1825,41 @@ def _spans(d: dict, v: Verdict) -> None:
     _head_criteria(d.get("head") or {}, v, ws)
     pos = {id(c): i for i, c in enumerate(v.criteria)}
     v.criteria.sort(key=lambda c: (0, int(c.id[1:])) if c.role == "producer" else (1, pos[id(c)]))
+
+
+def _decode_spans(d: dict, v: Verdict) -> None:
+    """D4 from decode spans: the step (its EngineCore), the TP workers' wait for the GPU and for the next step (the host
+    gap: rpc.dequeue.wait), the EngineCore's own host phases (its workers wait meanwhile, the GPU is not fed); per step,
+    over the spans trace's window. A decode without spans keeps the engine-metrics D4."""
+    rows, win = (d.get("decode") or {}).get("split") or [], d["win"][0]["s"] if d.get("win") else None
+    ws = f"{win:.0f} s detail window" if win else "detail window"
+    for x in v.decode:
+        ec = next((r for r in rows if r["node"] == x["node"] and r["role"] == "engine_core" and r["steps"]), None)
+        wk = [r for r in rows if r["node"] == x["node"] and r["role"] == "runner"]
+        c = next((c for c in v.criteria if c.id == "D4" and c.scope == x["node"]), None)
+        if not (ec and wk and win and c):
+            continue
+        per = win * 1e3 / ec["steps"]  # a share of the window -> ms per step
+        m = {k: sum(r[k] for r in wk) / len(wk) for k in ("compute_wait", "idle", "host", "step_untracked")}
+        ph = sorted(((r["name"], r["host_share"] + (r["class_share"] if r["class"] in ("host", "step", "gc") else 0.0))
+                     for r in (d.get("decode") or {}).get("parts") or [] if r["utid"] == ec["utid"]), key=lambda t: -t[1])
+        hs = x["host_split"] = {
+            "step_ms": ec["step_mean_ms"], "steps": ec["steps"], "workers": len(wk), "gpu_wait_ms": m["compute_wait"] * per,
+            "wait_next_ms": m["idle"] * per, "worker_host_ms": (m["host"] + m["step_untracked"]) * per,
+            "ec_host_ms": (ec["host"] + ec["step_untracked"] + ec["gc"]) * per, "ec_phases": [(n, sh * per) for n, sh in ph[:4]]}
+        share = hs["wait_next_ms"] / hs["step_ms"]
+        c.value, c.passed, c.confidence = round(share, 4), share <= DECODE_HOST_GAP_OK, "M"
+        c.target = f"TP workers' wait for the next step (the host gap) <= {DECODE_HOST_GAP_OK:g} of the step"
+        c.source = f"atom_loop_split, atom_loop_parts ({ws}; the decode's EngineCore and {len(wk)} TP workers' spans)"
+        c.note = (f"step {hs['step_ms']:.1f} ms (EngineCore, {ec['steps']:,} steps); TP workers a step: GPU wait "
+                  f"{hs['gpu_wait_ms']:.1f} ms, own host {hs['worker_host_ms']:.1f}, wait for the next step {hs['wait_next_ms']:.1f} "
+                  f"(the host gap); EngineCore host {hs['ec_host_ms']:.1f} ms a step ("
+                  + ", ".join(f"{n} {ms:.1f}" for n, ms in hs["ec_phases"]) + "), its workers waiting meanwhile (not overlapped "
+                  f"by the GPU); engine metrics: wall - forward {x['gap_ms']:.2f} ms, so the GPU idles at most "
+                  f"{min(hs['wait_next_ms'], x['gap_ms']):.2f} ms of it")
+        if x["device_not_compute"]:  # V2 stands: the split shown, D4 not judged
+            c.passed = None
+            c.note += f"; not judged: forward share {x['fwd_share']:.3f} vs GPU busy {x['busy_pct']:.1f}% (V2)"
 
 
 def _hold_spans(h: dict, v: Verdict, ws: str) -> None:
@@ -1890,7 +1970,13 @@ def _head_criteria(h: dict, v: Verdict, ws: str) -> None:
     v.head["status"] = h.get("status") or err
 
 
-N_FULL = 0.9 * SEATS  # spec D7 target: N >= 0.9 x seats (or the TPOT bound first)
+N_FULL = 0.9  # spec D7 target: N >= this x seats (or the TPOT bound first)
+
+
+def _n_full(d: dict) -> float:
+    return N_FULL * d["seats"]
+
+
 # Criterion -> register topics (rows whose text matches are levers too: an id named in a row).
 LEVER_TOPIC = {"P2": ("层划分", "切层", "不均"), "D6": ("慢节点",), "P7": ("慢节点",), "S8": ("gpuclk", "慢节点"),
                "S7": ("路由", "GoAway"), "S3": ("交接塌陷",), "S4": ("交接塌陷", "pd-send", "P->D"), "D5": ("交接塌陷",),
@@ -1973,23 +2059,29 @@ def _gains(v: Verdict, pj: dict, ceiling: float) -> None:
             c.gain_upper = g - tok * rb / (1 - rb)  # the big prefix losses' part only
             why = (f"avoidable compute freed: the rebuild's {tok * rb / (1 - rb):,.0f} measured, counted in full as P4's is, "
                    f"the big prefix losses' {c.gain_upper:,.0f} an upper bound (counts half in the ranking)")
-        elif c.id in ("D1", "D3", "D5", "D6", "D7") and c.scope in dec and v.binding_role in ("decode", "handoff"):
+        elif c.id in ("D1", "D3", "D4", "D5", "D6", "D7") and c.scope in dec and v.binding_role in ("decode", "handoff"):
             d = dec[c.scope]
             share_nodes = 1 / len(dec)
             if c.id == "D1" and d["busy_pct"]:
                 g, why = tok * share_nodes * (100 / d["busy_pct"] - 1), "GPU idle removed on this node"
             elif c.id == "D3" and d["pad_share_E"]:
                 g, why = tok * share_nodes * (1 / (1 - d["pad_share_E"]) - 1), "padding removed, upper bound"
-            elif c.id == "D6" and c.scope in v.decode_index:
-                ex = v.decode_index[c.scope]["excess_ms"]
-                g, why = tok * share_nodes * (ex / max(d["wall_ms"] - ex, 1e-9)), "the node at the reference's step time"
+            elif c.id == "D6" and (x := next((x for x in (v.decode_peers.get(c.scope), v.decode_index.get(c.scope))
+                                              if x and x.get("slow")), None)):
+                ex = x["excess_ms"]
+                g = tok * share_nodes * (ex / max(d["wall_ms"] - ex, 1e-9))
+                why = "the node at its peers' step time" if "peers" in x else "the node at the reference's step time"
+            elif c.id == "D4" and d.get("host_split"):
+                hg = min(d["host_split"]["wait_next_ms"], d["gap_ms"])
+                g = tok * share_nodes * (hg / max(d["wall_ms"] - hg, 1e-9))
+                why = "the host gap hidden behind the forward, at most the non-forward gap: upper bound"
             elif c.id == "D5" and d["parked_share"]:
                 g, why = tok * share_nodes * d["parked_share"], "parked seats running"
-            elif c.id == "D7" and v.binding_role == "decode" and d["beta_ms_per_row"] and d["N"] < N_FULL:
+            elif c.id == "D7" and v.binding_role == "decode" and d["beta_ms_per_row"] and d["N"] < (nf := _n_full(d)):
                 # one node's retention caps the concurrency every node gets: the whole decode tier gains
-                wall_t = d["wall_ms"] + d["beta_ms_per_row"] * (N_FULL - d["N"])
-                g = tok * ((N_FULL / wall_t) / (d["N"] / d["wall_ms"]) - 1)
-                why = f"every decode N {d['N']:.0f} -> {N_FULL:.0f} at the run's fwd-vs-N slope (TPOT bound not modeled)"
+                wall_t = d["wall_ms"] + d["beta_ms_per_row"] * (nf - d["N"])
+                g = tok * ((nf / wall_t) / (d["N"] / d["wall_ms"]) - 1)
+                why = f"every decode N {d['N']:.0f} -> {nf:.0f} at the run's fwd-vs-N slope (TPOT bound not modeled)"
         elif c.id == "S9" and p and v.decode:
             if v.binding_role != "producer":
                 g = tok * gpus_p / (gpus_p + gpus_d) * float(c.value)
@@ -1998,8 +2090,8 @@ def _gains(v: Verdict, pj: dict, ceiling: float) -> None:
                 eff = []
                 for d in v.decode:
                     if d["beta_ms_per_row"]:
-                        wall_t = d["wall_ms"] + d["beta_ms_per_row"] * (N_FULL - d["N"])
-                        eff.append(1 - (d["N"] / d["wall_ms"]) / (N_FULL / wall_t))
+                        wall_t = d["wall_ms"] + d["beta_ms_per_row"] * (_n_full(d) - d["N"])
+                        eff.append(1 - (d["N"] / d["wall_ms"]) / (_n_full(d) / wall_t))
                 if eff:
                     g = tok * gpus_d / (gpus_p + gpus_d) * sum(eff) / len(eff)
                     why = "decode GPUs at full seats, upper bound (TPOT bound not modeled)"
@@ -2009,7 +2101,7 @@ def _gains(v: Verdict, pj: dict, ceiling: float) -> None:
             h, k = v.fill["headroom"], v.fill["fills_first"]
             g = tok * (h[k] - 1)
             why = (f"C raised until the {k} fills (x{h[k]:.3f}: " + ("producer at its full rate" if k == "producer" else
-                                                                    f"decode N to {N_FULL:.0f} at the run's fwd-vs-N slope")
+                                                                    f"decode N to {N_FULL:g} x seats at the run's fwd-vs-N slope")
                    + "".join(f"; the {o} x{x:.3f}" for o, x in h.items() if o != k and x)
                    + "), upper bound: TTFT / TPOT bounds not modeled")
         c.gain_tok_s_gpu, c.gain_basis = (None if g is None else max(0.0, g)), why
@@ -2036,6 +2128,14 @@ def _levers(v: Verdict, register: str | None) -> None:
             if named or topic:
                 hit.append(rid)
         c.lever = ", ".join(dict.fromkeys(hit))
+
+
+def _status(c: Criterion) -> str:
+    """pass / FAIL; else 'not judged' when its note says why (device time not compute: V2; too few cells, ...), 'not
+    decided' when it has a value whose bound straddles the target, else 'not measured'."""
+    if c.passed is not None:
+        return "pass" if c.passed else "FAIL"
+    return "not judged" if "not judged" in c.note else "not measured" if c.value is None else "not decided"
 
 
 def _fail_label(c: Criterion, long: bool = False) -> str:
@@ -2124,7 +2224,7 @@ def _decode_losses(v: Verdict, tok_s_gpu: float | None) -> None:
             v.losses.append(Loss(name, "decode", d["node"], "wall" if "seats" not in name else "seats", share, dt,
                                  "serving", src, conf))
         v.losses.append(Loss("empty seats", "decode", d["node"], "seats", 1 - d["seats_used"], None, "serving (KV retention / P:D)",
-                             "running / 192", "M", f"N {d['N']:.1f}"))
+                             f"running / {d['seats']}", "M", f"N {d['N']:.1f}"))
 
 
 def _reconcile(v: Verdict) -> None:
@@ -2160,11 +2260,12 @@ def _reconcile(v: Verdict) -> None:
 
 def _reprice_padding(v: Verdict) -> None:
     """A slow decode node steepens the run's own forward-vs-N slope (0.41 vs 0.20-0.23 clean on one measured pair):
-    padding is then priced at the reference build's slope, and the page says so."""
+    padding is then priced at the reference build's slope, and the page says so; only on a node of the reference's
+    decode config (another verify width has another slope)."""
     rb = v.decode_ref_beta
     for d in v.decode:
         b = d["beta_ms_per_row"]
-        if rb and b and b > 1.5 * rb:
+        if rb and b and b > 1.5 * rb and d["node"] not in v.decode_ref_why:
             d["beta_run_ms_per_row"], d["beta_ms_per_row"] = b, rb
             d["pad_ms_E"] = rb * d["pad_rows"]
             d["pad_share_E"] = d["pad_ms_E"] / d["wall_ms"]
@@ -2207,12 +2308,14 @@ def build(trace: str, ceiling: float | None = None, spans: str | None = None, re
         _ttft(tp, v)
         _health(tp, v)
         _tp_read(tp, v, "run trace")
-        if decode_ref and v.decode and Path(decode_ref).is_file():
-            from atom.sysprof import decode_index
-
+        if v.decode:
             tp.query("INCLUDE PERFETTO MODULE atom.decode_bins")
+            v.decode_peers = decode_index.peer_index(tp)
+        if decode_ref and v.decode and Path(decode_ref).is_file():
             dref = json.loads(Path(decode_ref).read_text())
-            v.decode_index = {r["node"]: r for r in decode_index.node_index(tp, dref)}
+            v.decode_ref_loaded = True
+            v.decode_ref_why = {d["node"]: w for d in v.decode if (w := decode_index.config_diff(dref, d["config"]))}
+            v.decode_index = {r["node"]: r for r in decode_index.node_index(tp, dref) if r["node"] not in v.decode_ref_why}
             v.decode_ref_beta = dref.get("beta_ms_per_row")
             _reprice_padding(v)
         if stage_ref and v.producer and Path(stage_ref).is_file():
@@ -2248,6 +2351,7 @@ def build(trace: str, ceiling: float | None = None, spans: str | None = None, re
             raise spans_res["error"]
         if v.producer:
             _spans(spans_res["d"], v)
+        _decode_spans(spans_res["d"], v)
     _tp_criteria(v)
     if not v.invalid and not v.unjudged:  # no gains or levers on a role the metrics cannot judge
         _gains(v, pj, ceiling)
@@ -2286,7 +2390,7 @@ def render_md(v: Verdict) -> str:
     if v.binding_role == "handoff" and pk:  # a share of seats, apart from the wall points
         top_s += f"; parked P->D loads up to {pk.share:.1%} of resident seats ({pk.scope})"
     if v.binding_role == "decode" and v.decode:
-        top_s += f"; seats used {min(d['seats_used'] for d in v.decode):.2f}-{max(d['seats_used'] for d in v.decode):.2f} of {SEATS}"
+        top_s += f"; seats used {min(d['seats_used'] for d in v.decode):.2f}-{max(d['seats_used'] for d in v.decode):.2f} of {_seats_text(v)}"
     dev = _device_time_text(v)
     if v.invalid:
         out = [f"INVALID point: {v.invalid}" + (f"; {dev}" if dev else "") + ".", "",
@@ -2324,7 +2428,7 @@ def render_md(v: Verdict) -> str:
             "| id | role | scope | value | target | pass | confidence | gain if passed, tok/s/GPU (E) | lever | source | note |",
             "|---|---|---|---|---|---|---|---|---|---|---|"]
     for c in v.criteria:
-        ps = {True: "pass", False: "**FAIL**", None: "not measured"}[c.passed]
+        ps = "**FAIL**" if c.passed is False else _status(c)
         gain = "" if c.gain_tok_s_gpu is None else f"{c.gain_tok_s_gpu:,.0f} ({c.gain_basis})"
         out.append(f"| {c.id} | {c.role} | {c.scope} | {_fmt(c.value)} | {c.target} | {ps} | {c.confidence} | {gain} | {c.lever} | "
                    f"{c.source} | {c.note} |")
@@ -2358,7 +2462,7 @@ def render_md(v: Verdict) -> str:
 
         out += [""] + capacity_md(v.capacity).rstrip("\n").splitlines()
     if v.decode:
-        out += ["", "## Decode", "", "| node | busy % | N | running/192 | parked/resident | wall ms | fwd ms | gap ms | pad ms (E) | us/seq-step | retention s | held |",
+        out += ["", "## Decode", "", "| node | busy % | N | running/seats | parked/resident | wall ms | fwd ms | gap ms | pad ms (E) | us/seq-step | retention s | held |",
                 "|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for d in v.decode:
             out.append(f"| {d['node']} | {_fmt(d['busy_pct'])} | {d['N']:.1f} | {d['seats_used']:.2f} | {_fmt(d['parked_share'])} | "
@@ -2379,6 +2483,8 @@ def render_md(v: Verdict) -> str:
         if bs:
             out += ["", "By segment (Little on the gauge within the segment): "
                     + ", ".join(f"{k} {x * 1e3:,.0f} ms" for k, x in bs.items()) + "."]
+        if h.get("path"):
+            out += ["", "Report path (spans): " + "; ".join(f"{r['node']}: {r['path']} ({r['note']})" for r in h["path"]) + "."]
         if h.get("split_status"):
             out += ["", f"Hand-off steps from spans not measured: {h['split_status']}."]
     elif v.producer:
@@ -2479,10 +2585,11 @@ def main_verdict(args) -> int:
                               "lever": c.lever} for c in v.ranked],
           "structural": [{"id": c.id, "value": c.value, "gain_tok_s_gpu": c.gain_tok_s_gpu, "gain_basis": c.gain_basis,
                           "lever": c.lever} for c in v.structural],
-          "criteria": [{**asdict(c), "pass": c.passed} for c in v.criteria],
+          "criteria": [{**asdict(c), "pass": c.passed, "status": _status(c)} for c in v.criteria],
           "losses": [asdict(x) for x in v.losses], "producer": v.producer, "decode": v.decode,
           "reconcile": v.reconcile, "ttft": v.ttft, "stagefit": v.stagefit, "quantiles": v.quantiles,
-          "decode_index": v.decode_index, "notes": v.notes, "invalid": v.invalid, "unjudged": v.unjudged, "health": v.health,
+          "decode_index": v.decode_index, "decode_peers": v.decode_peers, "decode_ref_why": v.decode_ref_why,
+          "notes": v.notes, "invalid": v.invalid, "unjudged": v.unjudged, "health": v.health,
           "fill": v.fill, "ceiling": v.ceiling, "account": v.account, "flags": v.flags, "store": v.store, "hold": v.hold,
           "pacing": v.pace, "capacity": v.capacity, "storeload": v.storeload, "head": v.head, "tool": v.tool}
     if v.tp:  # only with tp notes: a page without them stays as it was

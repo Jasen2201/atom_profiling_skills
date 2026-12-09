@@ -34,8 +34,9 @@ What it does:
     span read from the monitored function's frame (parameters at PY_START, any local or
     the return value `_rv` at PY_RETURN), one ARG record each; decode() hangs them on the
     slice (Slices.args_of / arg_map). Targets without args keep the plain callbacks.
-  * tracepoint notes: arming a role also arms atom.sysprof.tp when the engine tree has
-    it (tp.note(kind, a, b) at the engine's own call sites): one NOTE record (time, tp
+  * tracepoint notes: arming a role also arms the engine tree's tracepoint module,
+    atom.utils.tracepoints, else atom.sysprof.tp (older trees), when it has one
+    (note(kind, a, b) at the engine's own call sites): one NOTE record (time, tp
     kind, thread slot) and two (NOTE_A, NOTE_B: a, b) a note; decode() returns them
     as "notes" (Notes). Kinds 32-34, so decoders older than notes skip them.
 PY_UNWIND cannot be a local event in 3.12: an exit by exception has no record; the
@@ -54,7 +55,7 @@ Env:
   ATOM_SYSPROF_SPANS_ONLY=1       only the EXTRA targets (tests)
   ATOM_SYSPROF_SPANS_TRIGGER=[role=]mod:Qual.name,...   replace a role's triggers
                                   (no role=: pp_head; tests and benches)
-  ATOM_SYSPROF_TP=0               do not arm atom.sysprof.tp (its sites stay off)
+  ATOM_SYSPROF_TP=0               do not arm the tracepoint module (its sites stay off)
 """
 
 from __future__ import annotations
@@ -812,34 +813,43 @@ def _refresh_title() -> bool:
     return True
 
 
+TP_MODULES = ("atom.utils.tracepoints", "atom.sysprof.tp")  # ATOM's, then an older tree's patch
+
+
 def _tp_module():
-    """The engine tree's atom.sysprof.tp (its call sites import it first); None without."""
-    mod = sys.modules.get("atom.sysprof.tp")
-    if mod is None:
+    """The engine tree's tracepoint module, the first of TP_MODULES it has (its call
+    sites import it first) -> (module, "") or (None, why: each failed import)."""
+    why = []
+    for name in TP_MODULES:
+        if name in sys.modules:
+            return sys.modules[name], ""
         try:
-            mod = importlib.import_module("atom.sysprof.tp")
+            return importlib.import_module(name), ""
         except ImportError:
-            return None
-    return mod
+            why.append(f"no {name}")
+        except Exception as exc:  # noqa: BLE001 - a tree whose import fails has none: the next one
+            why.append(f"{name}: {exc!r}")
+    return None, "; ".join(why)
 
 
 def _arm_tp(mm, mask: int) -> None:
-    """tp.arm(a sink into this ring) where the engine tree carries atom.sysprof.tp; the
-    header's "tp" says what happened, "tp_names" its kind names. Never raises."""
+    """tp.arm(a sink into this ring) where the engine tree carries a tracepoint module;
+    the header's "tp" says what happened, "tp_names" its kind names. Never raises."""
     if os.environ.get("ATOM_SYSPROF_TP", "").strip() == "0":
         _S["tp_state"] = "off (ATOM_SYSPROF_TP=0)"
         return
+    tp = None
     try:
-        tp = _tp_module()
+        tp, why = _tp_module()
         if tp is None:
-            _S["tp_state"] = "absent (no atom.sysprof.tp)"
+            _S["tp_state"] = f"absent ({why})"
             return
         names = getattr(tp, "NAMES", None)
         _S["tp_names"] = {str(int(k)): str(v) for k, v in names.items()} if isinstance(names, dict) else {}
         tp.arm(_make_note_sink(mm, mask))
     except Exception as exc:  # noqa: BLE001 - the role stays armed, without notes
         _S["tp_state"] = f"failed: {exc!r}"
-        _note_error(f"arming atom.sysprof.tp failed: {exc!r}")
+        _note_error(f"arming {getattr(tp, '__name__', 'the tracepoint module')} failed: {exc!r}")
         return
     _S["tp"] = tp
     _S["tp_state"] = f"armed ({getattr(tp, '__file__', '?')})"
@@ -1236,7 +1246,7 @@ class Slices:
 
 
 class Notes:
-    """Decoded tracepoint notes (atom.sysprof.tp) as array columns, in the order their
+    """Decoded tracepoint notes (TP_MODULES) as array columns, in the order their
     records completed (~ the writers' order). Reads as tuples (ts, slot, kind, a, b), ts
     on the writer's monotonic clock as the slices'; `.name(i)` the kind's name from the
     header's tp_names, else "tp.<kind>"."""
@@ -1704,6 +1714,7 @@ def _decode_fd(fd: int, out: dict, t_range, pad_ns: int, life: int | None, heade
 # --------------------------------------------------------------------- selftest
 _TOY = '''
 import sys, threading, time
+TP_MODULE = "atom.utils.tracepoints"  # the tracepoint module the self-test armed (it sets this)
 class Head:
     def _head_busy_loop(self, passes):
         for i in range(passes):
@@ -1721,7 +1732,7 @@ class Head:
         self.xfer({"nonce": (1 << 64) - 1 - i, "blocks": [0] * (i % 7)} if i % 10 else {"blocks": []})
         for _ in self.items(3):
             pass
-        tp = sys.modules.get("atom.sysprof.tp")
+        tp = sys.modules.get(TP_MODULE)
         if tp is not None and tp.ON:  # a tracepoint site; a str is not an int64: dropped
             tp.note(3, i, (1 << 63) - 1 - i)
             if i % 100 == 0:
@@ -1755,7 +1766,7 @@ class Head:
 def bg_work(n):
     for j in range(n):
         sum(range(2000)); time.sleep(0.0005)
-        tp = sys.modules.get("atom.sysprof.tp")
+        tp = sys.modules.get(TP_MODULE)
         if tp is not None and tp.ON:
             tp.note(4, -j, j)
 '''
@@ -1946,6 +1957,7 @@ def _selftest() -> int:
     install()
     import toyhead  # resolved by the finder as it loads
 
+    toyhead.TP_MODULE = tp.__name__
     passes = 3000
     bg = threading.Thread(target=toyhead.bg_work, args=(400,), name="toy-bg")
     bg.start()
@@ -2015,17 +2027,15 @@ def disarm():
 
 
 def _selftest_tp():
-    """The engine's atom.sysprof.tp when importable, else a stand-in with its interface
-    (the kit's copy runs outside any ATOM tree) -> (module, "real" | "stand-in")."""
-    try:
-        tp = _tp_module()
-    except Exception:  # noqa: BLE001 - an ATOM tree that does not import here
-        tp = None
+    """The engine's tracepoint module when importable, else a stand-in with its interface
+    as atom.utils.tracepoints (the kit's copy runs outside any ATOM tree) ->
+    (module, "real <its name>" | "stand-in")."""
+    tp, _ = _tp_module()
     if tp is not None:
-        return tp, "real"
-    tp = types.ModuleType("atom.sysprof.tp")
+        return tp, f"real {tp.__name__}"
+    tp = types.ModuleType(TP_MODULES[0])
     exec(_TP_STANDIN, tp.__dict__)  # noqa: S102 - a fixed stand-in
-    sys.modules["atom.sysprof.tp"] = tp
+    sys.modules[TP_MODULES[0]] = tp
     return tp, "stand-in"
 
 

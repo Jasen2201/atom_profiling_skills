@@ -67,9 +67,12 @@ The collector samples only processes whose drain file proves they are armed.
 Check a recording: every armed process has a drain file, the export log lists
 no missing or refused targets, and `records lost` is 0.
 
-Engine tracepoints (per request, per transfer, per PP pass) need the small
-`tp` patch in the engine tree (`atom/sysprof/tp.py` plus call sites); the hook
-arms it when the tree has it.
+Engine tracepoints (per request, per transfer, per PP pass) need the engine's
+tracepoint module and its call sites: ATOM carries them as
+`atom.utils.tracepoints`; an older tree needs the small `tp` patch
+(`atom/sysprof/tp.py` plus call sites). The hook arms the first of the two the
+tree has (same API and kind numbers); `src/atom/sysprof/tp.py` stays the
+decoder's source of kind names.
 
 ## (ii) Export one trace
 
@@ -173,7 +176,12 @@ $SP storeload <run dir> --point <P> [--skip-s S] [--json]
   both; it is measured when the fully keyed requests hold at least 90% of the
   window's write request and release spans (the coverage is printed), and not
   measured on a trace recorded without the key (the rest of the hold is then
-  shown as A + C, never as A).
+  shown as A + C, never as A). The report path is read from the push spans
+  (`pd.report.push`); with stack samples its line also says on which send
+  processes the push call shows in the stacks ("push seen in stacks on stage N
+  (k samples)"), evidence beside the spans, not the path: a trace whose spans
+  read the poll path while the stacks show a push says so, and its hold steps
+  still read the poll path.
 - **PP head** (`atom.headreplay`, spans): the stage-0 GPU timeline replayed per
   forward; each gap split by who held the next launch, giving the head's share
   of the stage-0 wall: measured on the gaps an exact anchor pinned, an upper
@@ -200,7 +208,9 @@ read from the run itself unless `--ceiling` is given: the capacity ledger's C
 when every stage's pass-time fit is good, else its full-feed rate at F = 1;
 the page prints both and which one it used, and appends the capacity ledger.
 A loss row never goes negative: a part computed above the ceiling shows 0
-with a note.
+with a note. A criterion reads pass, FAIL, not judged (its note says why, e.g.
+device time not compute: V2), not decided (it has a value but its bound
+straddles the target, e.g. an upper bound above it) or not measured.
 P3 (partial-step fixed cost) uses the run's own fitted per-pass cost when that
 fit is good; P8 (avoidable prefill) pairs turns by session instance and says
 which source it read; the hand-off hold shows both definitions, the leg
@@ -211,6 +221,35 @@ steps. An item estimated (E) ranks at half its gain. A point whose GPU
 queues were evicted by the KFD driver for more than 1% of the window is
 marked INVALID. `--register` maps failing criteria to rows of a Markdown
 register of levers.
+
+The decode side reads each decode's launch config from the run dir
+(`d<i>/env.txt`, its ARGS line): its seats (max_num_seqs) and CUDA-graph sizes
+(padding, D3), the engine's defaults where the ARGS line omits the flag;
+without that line the page falls back to 192 seats and the campaign's graph
+sizes. D6 (node speed) compares each decode's step time at matched batch N
+with the run's other decodes (8-row N cells, the median of at least two peers,
+moved along the slope inside each node); a second pass leaves out the peers
+the first read slow, and a node left with fewer than two peers keeps a first
+failure, else is not judged ("a peer is slow"). With a `--decode-ref`
+reference D6 also compares against it, only when the reference's recorded
+decode config (model, compilation level, CUDA-graph mode and sizes or eager,
+quantization, speculative method and tokens per step, forced acceptance
+length, block size, TP / DCP, KV and index cache dtypes; parsed values)
+equals the run's; else that part says "not judged: reference config differs
+(...)". A reference without a recorded config (built before it) is never
+applied: rebuild it with `decode_index.build_reference`. verdict.json carries
+both sides (`decode_peers`, `decode_index`) and why the reference was not
+applied (`decode_ref_why`).
+Only a D6 failure against the peers lets a decode tier under 0.6 of its seats
+be the limiting role; one against the reference alone is listed, with no role
+of its own. D4 (host gap) with decode spans in `--spans`: per step, the
+EngineCore's step wall, the TP workers' wait for the GPU and for the next step,
+and the EngineCore's own host phases (its workers wait meanwhile); the
+criterion is the workers' wait for the next step, at most 1% of the step: that
+gap adds to the step 1:1, and an EngineCore that overlaps its scheduling and
+postprocessing with the forward leaves only the step's hand-off, well under 1%
+of a decode step. Its gain is capped by the engine's non-forward gap (wall -
+forward). Without decode spans D4 is the non-forward gap, not split.
 
 The hand-off is the limiting role only when finished requests hold over a
 quarter of the producer's KV pool while its kv gate is closed (that gate

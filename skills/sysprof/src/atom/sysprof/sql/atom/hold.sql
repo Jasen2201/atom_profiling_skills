@@ -22,7 +22,9 @@
 --     stable boundary "report emitted -> applied at the head" (poll.apply), read on
 --     both paths: through the stage's runner poll (pd.poll_done, then the head's next
 --     apply) and pushed to the head (its next kv_status read, then that apply).
---     atom_hold_path says which path the trace took; the rest of the hold (P finish ->
+--     atom_hold_path says which path the trace took (pd.report.push spans; with stack
+--     samples, the pushes seen in the send processes' stacks beside it, per stage:
+--     atom_hold_push_stacks); the rest of the hold (P finish ->
 --     the decode's write request) is the total less the measured steps.
 --     Write request -> release per request: its first write request to its last release,
 --     paired by the transfer key both spans carry (catalog args); measured when the fully
@@ -32,6 +34,8 @@
 -- atom_hold_status says, per part, measured or not and why. Percentiles nearest-rank.
 
 INCLUDE PERFETTO MODULE atom.spans;
+INCLUDE PERFETTO MODULE atom.cpuprof;
+INCLUDE PERFETTO MODULE atom_overlay.patterns;
 
 -- (a) engine metrics: the scheduler's tracks, time-weighted over a window.
 CREATE PERFETTO TABLE _atom_hd_win(window STRING, ts LONG, ts_end LONG) AS
@@ -248,19 +252,46 @@ SELECT node, part,
 FROM r GROUP BY node, part
 ORDER BY node, part;
 
--- Which path carried the reports to the head: 'push' when the send process's pushes
--- are recorded (pd.report.push), 'pipe' when only the stage runner's poll is.
+-- Per send process (node, stage): its stack samples in the window and those inside the
+-- report push (PPKVStatusPusher, or a site's 'hold' / 'push frame' overlay pattern).
+CREATE PERFETTO TABLE atom_hold_push_stacks(node STRING, stage LONG, samples LONG, push_samples LONG) AS
+WITH l AS (
+  SELECT leaf, max(function GLOB '*PPKVStatusPusher*' OR EXISTS (SELECT 1 FROM atom_overlay_pattern o
+    WHERE o.module = 'hold' AND o.kind = 'push frame' AND function GLOB o.pattern)) AS push
+  FROM _atom_sample_leaf_fn GROUP BY leaf
+)
+SELECT p.node, s.stage, count(*) AS samples, sum(coalesce(l.push, 0)) AS push_samples
+FROM atom_sample s JOIN atom_process p USING (upid) LEFT JOIN l ON l.leaf = s.callsite_id
+WHERE s.role = 'pd_send' GROUP BY p.node, s.stage ORDER BY p.node, s.stage;
+
+-- The reports' path to the head: 'push' with pd.report.push spans, 'pipe' with the runner's
+-- polls only; the note adds the pushes seen in the send processes' stacks (evidence).
 CREATE PERFETTO TABLE atom_hold_path(node STRING, path STRING, note STRING) AS
-SELECT r.node,
-  CASE WHEN (SELECT count(*) FROM _atom_hd_ev e WHERE e.node = r.node AND e.kind = 'push') > 0 THEN 'push'
-    WHEN (SELECT count(*) FROM _atom_hd_ev e WHERE e.node = r.node AND e.kind = 'poll_done') > 0 THEN 'pipe'
-    ELSE 'unknown' END AS path,
-  CASE WHEN (SELECT count(*) FROM _atom_hd_ev e WHERE e.node = r.node AND e.kind = 'push') > 0
-      THEN 'the send process pushes its reports to the head''s kv_status (pd.report.push spans)'
-    WHEN (SELECT count(*) FROM _atom_hd_ev e WHERE e.node = r.node AND e.kind = 'poll_done') > 0
+WITH st AS (
+  SELECT node, sum(samples) AS samples, sum(push_samples) AS push, count(*) AS stages,
+    sum(push_samples > 0) AS pushing,
+    group_concat(iif(push_samples > 0, printf('stage %d (%d samples)', stage, push_samples), NULL), ', ') AS seen
+  FROM atom_hold_push_stacks GROUP BY node
+),
+ev AS (
+  SELECT r.node, (SELECT count(*) FROM _atom_hd_ev e WHERE e.node = r.node AND e.kind = 'push') AS push,
+    (SELECT count(*) FROM _atom_hd_ev e WHERE e.node = r.node AND e.kind = 'poll_done') AS poll
+  FROM (SELECT DISTINCT node FROM _atom_hd_relproc) r
+)
+SELECT ev.node,
+  CASE WHEN ev.push > 0 THEN 'push' WHEN ev.poll > 0 THEN 'pipe' ELSE 'unknown' END AS path,
+  CASE WHEN ev.push > 0 THEN 'the send process pushes its reports to the head''s kv_status (pd.report.push spans)'
+    WHEN ev.poll > 0 AND st.push > 0 THEN 'per spans: the stage runner polls the reports (pd.poll_done; no pd.report.push spans)'
+    WHEN ev.poll > 0
       THEN 'assumed: the stage runner polls the reports (pd.poll_done); a tree that pushes them is told apart only by pd.report.push spans'
-    ELSE 'neither pd.poll_done nor pd.report.push spans' END AS note
-FROM (SELECT DISTINCT node FROM _atom_hd_relproc) r;
+    ELSE 'neither pd.poll_done nor pd.report.push spans' END
+  || CASE WHEN st.push > 0 AND ev.push = 0 AND ev.poll > 0
+      THEN printf('; the stacks show a push on %s, none on the other %d send processes: every stage''s hold steps '
+                  || 'read the poll path, a pushing stage''s too', st.seen, st.stages - st.pushing)
+    WHEN st.push > 0 THEN printf('; push seen in stacks on %s; not on the other %d send processes', st.seen, st.stages - st.pushing)
+    WHEN st.samples > 0 THEN printf('; no push in the stacks of %d send processes (%,d samples)', st.stages, st.samples)
+    ELSE '' END AS note
+FROM ev LEFT JOIN st USING (node);
 
 -- The hold split per producer node: both totals (the full window when there is one), the measured steps on
 -- the node's path and the rest; ms NULL: not measured (the note says why).
