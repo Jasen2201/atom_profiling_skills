@@ -387,6 +387,24 @@ def test_aggregated_servers_judge_decode_views_and_no_hand_off(aggregated):
     assert _by(v, "D4", "S0-a").value == pytest.approx(0.4, abs=0.01)  # the decode views run on an S node
 
 
+def test_a_placeholder_s10_keeps_the_store_load_busy_note(aggregated, monkeypatch):
+    """S10 with no gate input is filled before the spans are read, so the Store load threads' busy split reaches it."""
+    from hostview import verdict
+
+    busy = {"stage": None, "threads": 8, "busy_threads": 2.0, "fence": 0.5, "slot_wait": 0.1, "get": 0.2,
+            "host_offcpu": 0.1}
+    real = verdict._spans_query
+
+    def query(tp, run_trace=False):
+        return {**real(tp, run_trace), "storeload": {"busy": [busy]}}
+
+    monkeypatch.setattr(verdict, "_spans_query", query)
+    trace = aggregated[2]
+    s10 = _by(verdict.build(trace, spans=trace), "S10")
+    assert s10.value is None
+    assert s10.note.endswith(f"; {verdict._storeload_busy_text({**busy, 'stages': 0})}")
+
+
 def test_aggregated_nics_are_the_decodes_and_no_p_to_d_bytes(aggregated):
     """An aggregated server's NICs are the AgentX decode rx / tx; its bytes per request are no P->D bytes."""
     from hostview.query import _rows, _tp
@@ -706,7 +724,7 @@ def test_the_spare_s_gpu_split_comes_from_the_launch():
         v.nodes, v.binding_role, v.launch = ["D0-b", "P-a"], "decode", launch
         v.producer = {"stages": [{"F": 0.9}], "binding_stage": 0, "step_ratio": 1.0}
         v.decode = [{"node": "D0-b"}]
-        v.criteria = [verdict.Criterion("S9", "system", "producer spare", 0.3, "<= 0.15", False, "-", "M")]
+        v.criteria = [verdict.Criterion("S9", "producer spare", 0.3, "<= 0.15", False, "-", "M")]
         verdict._gains(v, {"infx": {"tok_s_gpu": 100.0}}, None)
         return v.criteria[0]
 
@@ -855,7 +873,7 @@ def test_d4_takes_the_engine_and_its_workers_from_the_decode_spans():
 
     v = _bare(verdict)
     v.decode = [{"node": "D0-a", "gap_ms": None, "fwd_why": "not measured", "device_not_compute": False}]
-    v.criteria.append(verdict.Criterion("D4", "decode", "D0-a", None, "", None, "", "n/a"))
+    v.criteria.append(verdict.Criterion("D4", "D0-a", None, "", None, "", "n/a"))
     split = [{"node": "D0-a", "role": "engine", "steps": 1000, "step_mean_ms": 20.0, "utid": 1, "host": 0.1,
               "step_untracked": 0.0, "gc": 0.0},
              {"node": "D0-a", "role": "model_worker", "steps": 1000, "compute_wait": 0.6, "idle": 0.2, "host": 0.1,
