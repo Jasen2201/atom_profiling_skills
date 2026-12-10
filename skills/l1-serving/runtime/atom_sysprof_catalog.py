@@ -2,7 +2,12 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""ATOM sysprof: the span catalog of each process role (data only, stdlib only).
+"""ATOM sysprof: each process role, declared once (data and two readers of it, stdlib only).
+
+ROLES holds one row per role: its hook triggers and span catalog, its title patterns, span-name
+prefix, collector sample rate, display label and order. The hook, the collector, the spec's rate
+default and the exporter's process names all read these rows; `api`, `router` and the Store's
+processes are unhooked rows (no trigger), named from their titles alone.
 
 `spans.py` arms one role per process: the role whose trigger runs first. A target is
 (module, qualname, label, flags); flags, comma-separated: "cpu" (thread CPU at enter /
@@ -28,11 +33,11 @@ about 1.3 us on a VM ("cpu" +2.3 us; bare metal about half). A role's cost per s
 its rate of work x the spans that work takes x that unit cost; the spans per unit,
 counted from the code paths:
 
-  role                spans per unit of work
-  pp_stage            ~10 a step (an idle lap ~9)
-  runner, PP stage    forward thread per step; the relay thread ~7 a step
-  runner, decode TP   ~25 a step
-  engine_core         ~22 a step (a decode EngineCore)
+  role                       spans per unit of work
+  pp_stage_engine            ~10 a step (an idle lap ~9)
+  model_worker, PP stage     forward thread per step; the relay thread ~7 a step
+  model_worker, decode TP    ~25 a step
+  engine                     ~22 a step (a decode EngineCore)
 
 The ring waits ("gen", 2 slices = 4 events an RPC) add on top: the runner's
 acquire_read per dequeued RPC, the senders' acquire_write per enqueue.
@@ -55,6 +60,8 @@ second on the VM.
 """
 
 from __future__ import annotations
+
+import re
 
 _PPE = "atom.model_engine.pp_engine_core"
 _PPT = "atom.distributed.pp_transport"
@@ -291,17 +298,56 @@ ENGINE_CORE: tuple[tuple[str, str, str, str], ...] = (
     (_EC, "yield_gil", "gil.yield", ""),
 )
 
-# role -> triggers (the first one a process runs arms the role), spans, ring records
-# (a power of two; the drainer empties the ring once a second).
+# role -> its row, in title-match order (the PP head's title before a PP stage's; a worker's span
+# prefix before a sender's, whose pd.* spans a worker records too):
+#   triggers  the first one a process runs arms the role; () = unhooked
+#   spans     the catalog above; records: ring records (a power of two; the drainer empties the ring
+#             once a second)
+#   titles    patterns on the process title or command line, their named groups the process's fields
+#             (stage, rank, dp, port): the collector and the exporter name a process by the first row
+#             whose pattern matches
+#   stage     the stage a process of the role has by definition (the PP head's 0)
+#   prefix    the span-name prefix only this role records: names a process without a role record
+#   rate      the collector's austin rate, Hz (0 = none)
+#   label     display formats, the first whose fields are all known ({stage} {rank} {dp} {port} {pid})
+#   order     sibling order inside a node (+ stage, + 10 x stage + rank for a ranked process)
+_TITLE_TP = r"(?:^|::)(?:DP(?P<dp>\d+))?TP(?P<rank>\d+)(?!\d)"
 ROLES: dict[str, dict] = {
-    "pp_head": {"triggers": ((_PPE, "PPEngineCoreProc._head_busy_loop"),),
-                "spans": PP_HEAD, "records": 1 << 22},
-    "pp_stage": {"triggers": ((_PPE, "PPEngineCoreProc._downstream_busy_loop"),),
-                 "spans": PP_STAGE, "records": 1 << 18},
-    "runner": {"triggers": ((_AP, "AsyncIOProc.busy_loop"),),
-               "spans": RUNNER, "records": 1 << 20},
-    "pd_send": {"triggers": ((_SP, "child_main"),),
-                "spans": PD_SEND, "records": 1 << 21},
-    "engine_core": {"triggers": ((_EC, "EngineCore.busy_loop"), (_EC, "DPEngineCoreProc.busy_loop")),
-                    "spans": ENGINE_CORE, "records": 1 << 20},
+    "pp_head_engine": {"triggers": ((_PPE, "PPEngineCoreProc._head_busy_loop"),), "spans": PP_HEAD,
+                       "records": 1 << 22, "titles": (r"EngineCore_PP(?P<stage>0)(?!\d)",), "stage": 0,
+                       "prefix": "head.", "rate": 100, "label": ("EngineCore_PP{stage} (head)",), "order": 10},
+    "pp_stage_engine": {"triggers": ((_PPE, "PPEngineCoreProc._downstream_busy_loop"),), "spans": PP_STAGE,
+                        "records": 1 << 18, "titles": (r"EngineCore_PP(?P<stage>\d+)",), "prefix": "stage.",
+                        "rate": 20, "label": ("EngineCore_PP{stage}", "EngineCore_PP?"), "order": 10},
+    "model_worker": {"triggers": ((_AP, "AsyncIOProc.busy_loop"),), "spans": RUNNER, "records": 1 << 20,
+                     "titles": (_TITLE_TP,), "prefix": "runner.", "rate": 20,
+                     "label": ("TP{rank} (stage {stage})", "DP{dp}TP{rank}", "TP{rank}", "TP?"), "order": 40},
+    "kv_sender": {"triggers": ((_SP, "child_main"),), "spans": PD_SEND, "records": 1 << 21,
+                  "titles": (r"pd-send-pp(?P<stage>\d+)",), "prefix": "pd.", "rate": 5,
+                  "label": ("pd-send pp{stage}", "pd-send"), "order": 140},
+    "engine": {"triggers": ((_EC, "EngineCore.busy_loop"), (_EC, "DPEngineCoreProc.busy_loop")),
+               "spans": ENGINE_CORE, "records": 1 << 20, "titles": (r"(?:^|::)EngineCore(?:_DP(?P<dp>\d+))?(?!\w)",),
+               "prefix": "ec.", "rate": 50, "label": ("EngineCore_DP{dp}", "EngineCore"), "order": 10},
+    "api": {"triggers": (), "spans": (), "titles": (r"openai_server",), "label": ("API server",), "order": 5},
+    "router": {"triggers": (), "spans": (), "titles": (r"(?:^|/)atomesh(?:\s|$)",),
+               "label": ("router (atomesh)",), "order": 150},
+    "store_master": {"triggers": (), "spans": (), "titles": (r"(?:^|/)mooncake_master(?:\s.*?--rpc_port=(?P<port>\d+)|\s|$)",),
+                     "label": ("Store master :{port}", "Store master :{pid}"), "order": 160},
+    "store_client": {"triggers": (), "spans": (), "titles": (r"(?:^|/)mooncake_client(?:\s.*?--port=(?P<port>\d+)|\s|$)",),
+                     "label": ("Store client :{port}", "Store client :{pid}"), "order": 170},
 }
+
+
+def match_title(title: str) -> dict:
+    """The first row whose title pattern matches ``title``: {"role": ..., and its named groups' fields as ints}; {}."""
+    for role, r in ROLES.items():
+        for pat in r.get("titles", ()):
+            if m := re.search(pat, title or ""):
+                return {"role": role, **{k: int(v) for k, v in m.groupdict().items() if v is not None}}
+    return {}
+
+
+def default_rates() -> str:
+    """The hooked roles' collector rates, ``role=hz,...`` (the collector's and the spec's default)."""
+    return ",".join(f"{role}={r['rate']}" for role, r in ROLES.items() if r["triggers"])
+
