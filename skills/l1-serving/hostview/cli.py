@@ -17,7 +17,8 @@ runs, judge a phase, serve it.
                                                  exits once that is done; exit 3 without the consent
   status RUN_DIR [--json] [--agents]             phase, recorder, observers
   stop RUN_DIR                                   stop the recorder (it tears down and packs), or tear down from here
-  analyze RUN_DIR [--cut auto|full|A:B]          export, card, verdict, analysis.json
+  analyze RUN_DIR [--cut auto|full|A:B]          artifacts/l1_timeline.pftrace.gz; artifacts/host/: card, verdict,
+                                                 host.json (the findings' host block)
 
 The recording commands import the standard library only; the card and every number in it are SQL views in
 ``sql/atom``, which the analysis commands load into trace_processor.
@@ -113,7 +114,7 @@ def cmd_verdict(args) -> int:
     return main_verdict(args)
 
 
-MODULE_CMDS = ("capacity", "pointsum", "sessions", "storeload")  # their own CLIs: = python -m hostview.<name>
+MODULE_CMDS = ("capacity", "sessions", "storeload")  # their own CLIs: = python -m hostview.<name>
 
 
 def cmd_module(args) -> int:
@@ -257,15 +258,15 @@ def cmd_stop(a) -> int:
 
 
 def cmd_analyze(a) -> int:
-    from hostview.harness import analyze
+    from hostview import analyze
 
     root = Path(a.run_dir).resolve() / "host"
     if analyze.read_json(root / "run.json") is None:
         print(f"{root}: no run.json (not a recording)", file=sys.stderr)
         return 2
     r = analyze.analyze(root, cut=a.cut)
-    print(f"{r['status']}" + (f" -> {analyze.artifacts(root)}" if r["status"] == "ok" else ""))
-    analyze.write_findings(root)
+    print(f"{r['status']}" + (f" -> {root.parent / analyze.TRACE}, {analyze.artifacts(root)}"
+                              if r["status"] == "ok" else ""))
     return 0 if r["status"] == "ok" else 2 if r["status"].startswith("not run") else 1
 
 
@@ -393,7 +394,6 @@ def main(argv: list[str] | None = None) -> int:
                       "[--records F] [--window T0:T1] [--json])")),
         ("storeload", ("Store load path per request from the producer's log (RUN --point P | --window-from E0 "
                        "--window-to E1; [--skip-s S] [--json])")),
-        ("pointsum", "a recording's phase summary (RUN_DIR/host --point LABEL [--json])"),
     ):
         p = sub.add_parser(name, help=what, add_help=False)
         p.add_argument("rest", nargs=argparse.REMAINDER)
@@ -459,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--spec")
     p.add_argument("--wait-s", type=float, default=900.0)
     p.set_defaults(fn=cmd_stop)
-    p = sub.add_parser("analyze", help="export the recording, its card and verdict")
+    p = sub.add_parser("analyze", help="L1's timeline from the recording, its card, verdict and host.json")
     p.add_argument("run_dir")
     p.add_argument("--cut", help="auto (middle 120 s) | full | A:B (default: the recording's [record] cut)")
     p.set_defaults(fn=cmd_analyze)
