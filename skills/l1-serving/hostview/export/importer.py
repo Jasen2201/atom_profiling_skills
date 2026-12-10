@@ -21,7 +21,7 @@ Every stream is shifted onto the reference clock by its host's clock offset. Sou
   ``.jsonl.gz`` (one gzip member per stopped scraper) and ``.jsonl`` (a scraper killed after a resume) are both
   read, a record in both once; targets map to nodes through ``telemetry/targets.json``, and a target it does not
   list is said, not guessed.
-- ``sysprof/<node>/procs.jsonl`` (the collector): the role registry naming every process (stage, rank).
+- ``nodes/<node>/procs.jsonl`` (the collector): the role registry naming every process (stage, rank).
 - ``logs/<server>.log``: the producer's 'Scheduled prefill batch' passes, 'Gates closed' summaries,
   ``[OFFLOAD-LOAD-PROF]`` (``storeload.py``: one ``store load summary`` instant) and ``[OFFLOAD-LOOKUP-STATS]``
   (``atom.store_lookups``) lines; each decode's '[Cache Pool]' prefix-cache retention.
@@ -34,7 +34,7 @@ Every stream is shifted onto the reference clock by its host's clock offset. Sou
   ``atom:decode_batch_size_count{dp_rank="0"}`` (``tracks.STEPS_STAND_IN``), named by a 'decode steps source'
   instant, the process label ``decode_steps=`` and the target's forward-steps coverage.
 
-Also the 'profiling window' args from sysprof-point.json (``pointsum``), one ``atom.launch`` instant per server,
+Also the 'profiling window' args from the phase summary (``pointsum``), one ``atom.launch`` instant per server,
 router and service (its launch snapshot; a server's node tag and its launch facts: seats, graph sizes and token
 budget with their sources, ``launchfacts``), one ``atom.clock`` instant per host with an offset, ``atom.coverage``
 instants (``coverage``: what was measured and the status of what was not), and on a host with several nodes the GPU
@@ -66,7 +66,7 @@ from pathlib import Path
 from typing import ClassVar
 
 import launchfacts
-from hostview import CONTRACT
+from hostview import CONTRACT, clocks
 from hostview import coverage as cov
 from hostview.aiperf import LOG, AiperfDir, Record
 from hostview.export.tracks import ENGINE_TRACKS
@@ -189,7 +189,6 @@ class RunImporter:
         self.host_nodes: dict[str, list[Node]] = defaultdict(list)
         for n in self.nodes:
             self.host_nodes[n.host].append(n)
-        self.offsets = self.src.clock_offsets()
         self.win = self.src.window(point)
         self.t0, self.t1 = self.win[0] - pad_s, self.win[1] + 120.0
         self.notes: list[str] = []
@@ -207,7 +206,7 @@ class RunImporter:
 
     def _sh(self, host: str | None) -> float:
         """The clock offset (s) of ``host``'s stamps: subtracted to reach the reference clock."""
-        return self.offsets.get(host, 0.0) if host else 0.0
+        return self.src.shift(host)
 
     def _shared(self, n: Node) -> list[Node]:
         """The nodes on n's host when it has more than one (two pid namespaces on one host), else []."""
@@ -299,14 +298,12 @@ class RunImporter:
     def _clocks(self, lane: int) -> None:
         """One atom.clock instant per host with an offset (applied: the mean of its start and end offsets); a drift
         above 1 ms between them is a note."""
-        for host, c in sorted(self.src.clock_table().items()):
+        for host, c in sorted(clocks.table(self.src.manifest.get("hosts") or []).items()):
             args = {"host": host, "offset_ms": round(c["offset_s"] * 1e3, 4), "start_ms": round(c["start_us"] / 1e3, 4),
                     "end_ms": round(c["end_us"] / 1e3, 4), "drift_ms": round(c["drift_us"] / 1e3, 4),
                     "uncertainty_ms": round(c["uncertainty_us"] / 1e3, 4), "applied": "the mean of start and end"}
-            if abs(c["drift_us"]) > 1000 or c["uncertainty_us"] > 1000:
-                args["warning"] = (f"clock of {host} moved {c['drift_us'] / 1e3:+.1f} ms between the run's start and "
-                                   f"end (offsets measured to +/- {c['uncertainty_us']:.0f} us): its streams are "
-                                   "placed to that error")
+            if "warning" in c:
+                args["warning"] = c["warning"]
                 self.notes.append(f"clock warning: {args['warning']}")
             self.w.instant(lane, _ns(self.t0), "atom.clock", args)
             self.cov[f"clock {host}"] = "present" if "warning" not in args else f"present ({args['warning']})"
