@@ -18,8 +18,10 @@
 -- only queues.
 
 INCLUDE PERFETTO MODULE atom.verdict;
+INCLUDE PERFETTO MODULE atom.stages;
 INCLUDE PERFETTO MODULE atom.stagefit;
 INCLUDE PERFETTO MODULE atom.agentx;
+INCLUDE PERFETTO MODULE atom.tp_summary;
 INCLUDE PERFETTO MODULE atom.thresholds;
 
 -- Every head scrape per producer node (also the import's pad before and after the window): passes, new
@@ -65,23 +67,17 @@ FROM s, atom_window w
 WHERE s.ts_next IS NOT NULL AND s.f IS NOT NULL AND s.sps IS NOT NULL
 ORDER BY s.node, s.stage, s.ts;
 
--- Per PP stage over the window: F, R, X = 1 - F - R, GPU s, steps, GPU ms/step, GPU us per new token
--- (the head's new tokens of the same intervals) and its F = 1 rate at the window's mix. R and X are NULL when
--- no interval carries the upstream-wait part (not measured, never 0).
+-- Per PP stage over the window: atom_stage_fr's F, R, X = 1 - F - R, GPU s, steps and GPU ms/step, the GPU us per
+-- new token (the head's new tokens of the window's feed intervals) and its F = 1 rate at the window's mix. R and X
+-- are NULL when no interval carries the upstream-wait part (not measured, never 0).
 CREATE PERFETTO TABLE atom_cap_stage(
   stage LONG, window_s DOUBLE, f DOUBLE, r DOUBLE, x DOUBLE, gpu_s DOUBLE, steps DOUBLE, ms_step DOUBLE,
   tok DOUBLE, us_tok DOUBLE, rate_f1 DOUBLE
 ) AS
-WITH h AS (SELECT sum(tok_per_s * dt) AS tok FROM atom_v_feed_iv),
-s AS (
-  SELECT stage, sum(dt) AS T, sum(f * dt) AS g, iif(count(r) = 0, NULL, sum(coalesce(r, 0) * dt)) AS rr,
-    sum(steps_per_s * dt) AS n
-  FROM atom_v_stage_iv GROUP BY stage
-)
-SELECT s.stage, s.T AS window_s, s.g / s.T AS f, s.rr / s.T AS r, 1 - (s.g + s.rr) / s.T AS x, s.g AS gpu_s, s.n AS steps,
-  iif(s.n > 0, 1e3 * s.g / s.n, NULL) AS ms_step, h.tok,
-  iif(h.tok > 0, 1e6 * s.g / h.tok, NULL) AS us_tok, iif(s.g > 0, h.tok / s.g, NULL) AS rate_f1
-FROM s, h
+WITH h AS (SELECT sum(tok_per_s * dt) AS tok FROM atom_v_feed_iv)
+SELECT s.stage, s.window_s, s.f, s.r, s.x, s.gpu_s, s.steps, s.ms_step, h.tok,
+  iif(h.tok > 0, 1e6 * s.gpu_s / h.tok, NULL) AS us_tok, iif(s.gpu_s > 0, h.tok / s.gpu_s, NULL) AS rate_f1
+FROM atom_stage_fr s, h WHERE s.f IS NOT NULL
 ORDER BY s.stage;
 
 -- One row: the binding stage (most GPU time per new token), A, the measured computed tok/s and their ratio.
@@ -134,8 +130,7 @@ FROM k JOIN e USING (stage)
 ORDER BY k.stage;
 
 -- One row: the closed loop. C = the point's concurrency; client: finished per s, mean in service,
--- latency and TTFT; producer: queue s (request_queue_time, counts a request parked on a Store
--- load), running s and Store-load park s (Little: running / parked over finished per s); think
+-- latency and TTFT; producer: queue s, running s and Store-load park s (atom_ttft_split); think
 -- s per request (follow-up turns' think over all requests); the bound with the producer queue gone
 -- (decode unchanged), A's req/s (finished per s x A / measured) and the knee N*; the bound and the knee are
 -- NULL when more requests are in service than C (Z < 0: requests overlap, not a closed loop of C).
@@ -146,20 +141,13 @@ CREATE PERFETTO TABLE atom_cap_loop(
   measured_over_bound DOUBLE
 ) AS
 WITH c AS (SELECT CAST(EXTRACT_ARG(arg_set_id, 'debug.conc') AS DOUBLE) AS conc FROM slice WHERE name = 'profiling window' LIMIT 1),
-m AS (  -- an absent series stays NULL (sum over no row), never 0
-  SELECT sum(iif(track = 'request queue seconds/s', mean, NULL)) AS q_s, sum(iif(track = 'requests queued/s', mean, NULL)) AS q_n,
-    sum(iif(track = 'requests_running', mean, NULL)) AS run, sum(iif(track = 'requests finished/s', mean, NULL)) AS fin,
-    sum(iif(track = 'requests_parked_kv_load', mean, NULL)) AS parked
-  FROM atom_proc_counter_mean WHERE role = 'scheduler (engine metrics)'
-),
 th AS (SELECT count(*) AS n, sum(iif(follow_up, 1, 0)) AS fu, sum(iif(follow_up, think_s, 0)) AS think FROM atom_agentx_turn),
 x AS (
   SELECT c.conc, s.finished_per_s, s.inflight, s.latency_mean_s AS lat, s.ttft_mean_s AS ttft,
     (c.conc - s.inflight) / s.finished_per_s AS z, th.think / th.n AS think_req, th.fu, th.n,
-    iif(m.q_n > 0, m.q_s / m.q_n, NULL) AS pq, iif(m.fin > 0, m.run / m.fin, NULL) AS prun,
-    iif(m.fin > 0, m.parked / m.fin, NULL) AS park,
+    t.producer_queue_s AS pq, t.producer_running_s AS prun, t.store_park_s AS park,
     (SELECT measured_over_a FROM atom_cap_a) AS share
-  FROM c, atom_agentx_summary s, m, th
+  FROM c, atom_agentx_summary s, atom_ttft_split t, th
   WHERE c.conc > 0 AND s.finished_per_s > 0
 )
 SELECT conc, finished_per_s, inflight, lat AS latency_s, ttft AS ttft_s, z AS z_s, think_req AS think_per_req_s,

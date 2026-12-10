@@ -46,13 +46,10 @@ from hostview.query import _rows, _tp, thresholds
 from hostview.stagefit import token_budget
 
 LEDGER_VERSION = 1
-FULL_STEP_TOK = 16384.0  # a step's tokens when the run does not say (older builds)
 LAG_SCAN = (-8, 40)  # in-flight passes scanned for the FIFO alignment (below 0: the log's 1 s stamps)
-DECODE_FIT_FROM = 0.75  # the decode slope is fitted on intervals at >= this share of the node's mean batch
+DECODE_FIT_FROM = 0.75  # the decode slope (atom_decode_slope_from) over intervals at >= this share of the node's mean batch
 # a stage's pass-time fit below this R2 does not predict its time: no C, B2 or wall split from it
 FIT_MIN_R2 = thresholds()["fit_r2"]
-FED_R = 0.01  # fed: the binding stage waited on its upstream under this share of an interval ...
-FED_TOK = 0.75  # ... and the passes carried at least this share of a full step on average
 FED_MIN_S = 60.0  # seconds of fed intervals the reachable F needs
 FULL_PASS = 0.998  # a log pass of at least this share of the budget is a full pass
 SMALL_PASS = 4096  # new tokens: a small pass (the pass-size summary)
@@ -351,27 +348,16 @@ def pipeline(seq: list[tuple[float, float]], fit: dict[int, dict], o_ms: dict[in
             "inflight_mean": sum(d - i for d, i in zip(done, issue)) / span}
 
 
-def _fed(stages: dict[int, list[dict]], head: dict[int, dict], b: int, budget: float) -> dict | None:
-    """Intervals the binding stage was fed (R_b < FED_R, passes >= FED_TOK of a full step; else R_b alone):
-    per stage the non-forward share X = 1 - F - R and its ms/step, and the passes' size."""
+def _fed(stages: dict[int, list[dict]], head: dict[int, dict], b: int, floor: set[int]) -> dict | None:
+    """The fed intervals, the ledger's full feed (``floor``: atom_v_feed_seg's floor segment) the binding stage ran:
+    per stage the non-forward share X = 1 - F - R and its ms/step, and the passes' size; None under FED_MIN_S."""
     rb = {r["ts"]: r for r in stages[b] if r["in_window"]}
-    for rule, need_tok in ((f"R_{b} < {FED_R:g}, >= {FED_TOK:g} x a full step a pass", True), (f"R_{b} < {FED_R:g}", False)):
-        sel = []
-        for ts, r in rb.items():
-            h = head.get(ts)
-            if r["r"] is None or r["r"] >= FED_R or not h or not h["passes"]:  # R not measured: not known fed
-                continue
-            if need_tok and h["tok"] / h["passes"] < FED_TOK * budget:
-                continue
-            sel.append(ts)
-        T = sum(rb[ts]["dt"] for ts in sel)
-        if T >= FED_MIN_S:
-            break
-    else:
+    sel = {ts for ts in rb if ts in floor and head.get(ts) and head[ts]["passes"]}
+    T = sum(rb[ts]["dt"] for ts in sel)
+    if T < FED_MIN_S:
         return None
-    sel = set(sel)
-    out = {"rule": rule, "seconds": T, "tok_per_pass": sum(head[t]["tok"] for t in sel) / sum(head[t]["passes"] for t in sel),
-           "stages": {}}
+    out = {"rule": "the ledger's full feed (atom_v_feed_seg floor)", "seconds": T,
+           "tok_per_pass": sum(head[t]["tok"] for t in sel) / sum(head[t]["passes"] for t in sel), "stages": {}}
     for s, rows in stages.items():
         rr = [r for r in rows if r["in_window"] and r["ts"] in sel]
         dt = sum(r["dt"] for r in rr)
@@ -389,33 +375,28 @@ def _fed(stages: dict[int, list[dict]], head: dict[int, dict], b: int, budget: f
 
 # -- part 3: closed loop --------------------------------------------------------------------
 def _decode_model(tp) -> dict | None:
-    """Decode step time vs batch: per node the 10 s intervals' wall ms/step against rows a batch (those at >=
-    DECODE_FIT_FROM of its mean batch: the range the bound extrapolates from), slope pooled within nodes; N0 = mean
-    batch, t0 = mean wall ms/step (step-weighted, mean over nodes)."""
+    """Decode step time vs batch: the run's decode slope over the intervals at >= DECODE_FIT_FROM of each node's mean
+    batch (atom_decode_slope_from: the range the bound extrapolates from), the forward's, else the wall's (no device
+    timer); N0 = mean batch, t0 = mean wall ms/step (step-weighted, mean over nodes)."""
     rows = [r for r in _rows(tp, "SELECT node, dt, steps_per_s, rows_per_s, batches_per_s FROM atom_v_decode_iv")
             if r["steps_per_s"] and r["rows_per_s"] and r["batches_per_s"]]
-    if not rows:
+    tp.query("INCLUDE PERFETTO MODULE atom.decode_bins")
+    sl = _rows(tp, f"SELECT * FROM atom_decode_slope_from({DECODE_FIT_FROM}, 0)")[0]
+    fwd = sl["beta_ms_per_row"] is not None
+    slope = sl["beta_ms_per_row"] if fwd else sl["wall_beta_ms_per_row"]
+    if not rows or slope is None:
         return None
     nodes = sorted({r["node"] for r in rows})
-    xs, ys, n0, t0 = [], [], [], []
+    n0, t0 = [], []
     for nd in nodes:
         rr = [r for r in rows if r["node"] == nd]
         w = [r["steps_per_s"] * r["dt"] for r in rr]
         n0.append(sum(r["rows_per_s"] / r["batches_per_s"] * x for r, x in zip(rr, w)) / sum(w))
         t0.append(sum(r["dt"] for r in rr) / sum(w) * 1e3)
-        rr = [r for r in rr if r["rows_per_s"] / r["batches_per_s"] >= DECODE_FIT_FROM * n0[-1]]
-        if len(rr) < 3:
-            continue
-        n = [r["rows_per_s"] / r["batches_per_s"] for r in rr]
-        t = [1e3 / r["steps_per_s"] for r in rr]
-        mn, mt = statistics.fmean(n), statistics.fmean(t)
-        xs += [x - mn for x in n]
-        ys += [y - mt for y in t]
-    sxx = sum(x * x for x in xs)
-    if not sxx:
-        return None
-    return {"slope_ms_per_row": sum(x * y for x, y in zip(xs, ys)) / sxx, "N0": statistics.fmean(n0),
-            "t0_ms": statistics.fmean(t0), "nodes": len(nodes), "intervals": len(rows), "r_batch_step": _corr(xs, ys)}
+    return {"slope_ms_per_row": slope, "N0": statistics.fmean(n0), "t0_ms": statistics.fmean(t0),
+            "slope_source": "TP rank 0's forward" if fwd else "the wall per step (no forward: the device timer is off)",
+            "nodes": len(nodes), "intervals": sl["intervals" if fwd else "wall_intervals"],
+            "r_batch_step": sl["r_batch_step" if fwd else "wall_r_batch_step"]}
 
 
 def _decode_at(dm: dict | None, r: float) -> tuple[float, float]:
@@ -653,16 +634,7 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
     t_hi = max([h["ts_next"] for h in head_all] + [w["ts_end"]]) / 1e9 + 1
     passes, psrc = log_passes(run, t_lo, t_hi, point)
     win_passes = [p for p in passes if w["ts"] / 1e9 <= p[0] < w["ts_end"] / 1e9]
-    bsrc = "given"
-    if not budget:
-        budget, bsrc = token_budget(run)
-    if not budget and win_passes:
-        budget, bsrc = float(max(p[1] for p in win_passes)), "largest pass in the log"
-    big = [h["tok"] / h["passes"] for h in head_win.values() if h["passes"] >= 5]
-    if not budget and big:
-        budget, bsrc = max(big), "largest 10 s mean tok/pass (a lower bound: the run dir does not say)"
-    if not budget:
-        budget, bsrc = FULL_STEP_TOK, f"default {FULL_STEP_TOK:,.0f}"
+    budget, bsrc = (budget, "given") if budget else token_budget(run)
     inflight, isrc = _env_inflight(run, len(stages), point)
     full = [p for p in win_passes if p[1] >= FULL_PASS * budget]
     # context a new token, per regressor: over the window and over its full passes
@@ -741,15 +713,18 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
         lv["C"] = out["C"]["tok_s"]
     else:
         out["C"] = {"measured": False, "why": "no context track and no per-pass log: a full step's context is unknown"}
-    fed = _fed(stages, head_win, b, budget)
-    if fed and b in fed["stages"]:
-        xb = fed["stages"][b]["X"]
+    floor = {r["ts"] for r in _rows(tp, "SELECT ts FROM atom_v_feed_seg WHERE seg_ledger = 'floor'")}
+    fed = _fed(stages, head_win, b, floor)
+    xb = ((fed or {"stages": {}})["stages"].get(b) or {}).get("X")
+    if xb is not None:
         out["B1"] = {"tok_s": a["a_tok_s"] * (1 - xb), "F_reach": 1 - xb, "fed": fed}
         lv["B1"] = out["B1"]["tok_s"]
     elif a["r"] is None:
-        out["B1"] = {"measured": False, "why": f"R_{b} (upstream wait) not measured: no upstream-wait part, no fed interval"}
+        out["B1"] = {"measured": False, "why": f"R_{b} (upstream wait) not measured: no upstream-wait part, X unknown"}
+    elif fed and b in fed["stages"]:
+        out["B1"] = {"measured": False, "why": f"R_{b} (upstream wait) not measured on the full-feed intervals: X unknown"}
     else:
-        out["B1"] = {"measured": False, "why": f"under {FED_MIN_S:.0f} s of intervals with R_{b} < {FED_R:g}"}
+        out["B1"] = {"measured": False, "why": f"under {FED_MIN_S:.0f} s of full-feed intervals (atom_v_feed_seg floor)"}
     o_ms = {s: x["x_ms_step"] or 0.0 for s, x in fed["stages"].items()} if fed else {}
     o_tok = fed["tok_per_pass"] if fed else 1.0
     kw = {"inflight": inflight, "hop_us": hop_us, "aux_us": aux_us, "clone_us": clone_us}
@@ -882,6 +857,10 @@ def render_md(led: dict) -> str:
                    + ("not measured" if sp is None else f"{sp:.2f} s") + f" of it); {lp.get('regime', '')}."), "",
               "| bound | req/s | new tok/s | vs now |", "|---|---|---|---|"]
         L += [f"| {k} | {x['req_s']:.2f} | {x['new_tok_s']:,.0f} | {x['gain']:+.1%} |" for k, x in lp["bounds"].items()]
+        if lp.get("decode"):
+            d = lp["decode"]
+            L += ["", f"Decode slows along {d['slope_source']}: {d['slope_ms_per_row']:.4f} ms a row ({d['intervals']} "
+                      "intervals, atom_decode_slope_from)."]
         L += ["", "Knee N* (a ceiling's req/s x the cycle without the producer queue; decode unchanged - slowing): " + "; ".join(
             f"{k} {x['decode unchanged']:.0f}" + (f"-{x['decode slows']:.0f}" if x.get("decode slows") else "")
             for k, x in lp["knee"].items())]

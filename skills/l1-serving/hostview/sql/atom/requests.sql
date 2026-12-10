@@ -6,6 +6,8 @@
 -- request carries the arg error = 1: TTFT, latency and the rates read the
 -- successful ones only (the InferenceX rule), the failures are counted apart.
 
+INCLUDE PERFETTO MODULE atom.base;
+
 CREATE PERFETTO TABLE atom_request(
   id LONG, ts LONG, dur LONG, ttft_ms DOUBLE, isl LONG, osl LONG, cached_tokens LONG,
   x_request_id STRING, conversation STRING, error LONG
