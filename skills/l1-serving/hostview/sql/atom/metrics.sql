@@ -29,6 +29,7 @@ INCLUDE PERFETTO MODULE atom.pdsend;
 INCLUDE PERFETTO MODULE atom.gc;
 INCLUDE PERFETTO MODULE atom.router;
 INCLUDE PERFETTO MODULE atom.gpu;
+INCLUDE PERFETTO MODULE atom.thresholds;
 INCLUDE PERFETTO MODULE atom.health;
 INCLUDE PERFETTO MODULE atom.stagefit;
 INCLUDE PERFETTO MODULE atom.decode_bins;
@@ -221,7 +222,7 @@ UNION ALL SELECT 'run', 'TPOT p90', 'run', '', _atom_m_tpot_pct(0.9), 'ms', 'tim
 UNION ALL SELECT 'run', 'requests in flight (client)', 'run', '', mean, 'requests', 'level', 0, 'atom_proc_counter_mean'
   FROM atom_proc_counter_mean WHERE role GLOB 'requests (aiperf*' AND track = 'requests in flight'
 UNION ALL SELECT 'run', 'export problems', 'run', '', count(*), 'problems', 'count', -1, 'atom_export_problem' FROM atom_export_problem
--- validity (the verdict's V1): the worst GPU process's KFD queue-eviction share of the window; > 0.01 = not a perf result
+-- validity (the verdict's V1): the worst GPU process's KFD queue-eviction share of the window; above the kfd_evicted_share row = not a perf result
 UNION ALL SELECT 'run', 'GPU process KFD evicted share (worst process)', 'run', '', max(share), 'fraction', 'share', -1,
   'atom_health_eviction' FROM atom_health_eviction HAVING count(*) > 0
 
@@ -252,9 +253,10 @@ UNION ALL SELECT 'router / client health', 'seconds with a client send delay >= 
   iif(count(s.send_delay_ms) = 0, NULL, sum(s.flags GLOB '*send delay*')), 's', 'count', -1, 'atom_router_health_second'
 FROM atom_router_health_second s, rh WHERE s.phase IN ('warm-up', 'window') GROUP BY s.phase
 -- the window's client errors only past S7 (finding 16's rule): within it, two runs read alike
-UNION ALL SELECT 'router / client health', 'client errors per request (past S7: > 1e-4 or a 5xx)', phase, host, errors_per_request,
-  'errors/request', 'level', -1, 'atom_router_health_summary'
-FROM rhs WHERE phase = 'window' AND (c5xx > 0 OR errors_per_request > 1e-4)
+UNION ALL SELECT 'router / client health',
+  printf('client errors per request (past S7: > %g or a 5xx)', atom_th('errors_per_request')), phase, host,
+  errors_per_request, 'errors/request', 'level', -1, 'atom_router_health_summary'
+FROM rhs WHERE phase = 'window' AND (c5xx > 0 OR errors_per_request > atom_th('errors_per_request'))
 
 -- producer PP stage: GPU time per step (ratio of means), idle, GPU per token, pd-send sends in service
 -- (Little: the mean number of sends being served; over the pool's workers it is the pool's utilization)

@@ -20,14 +20,15 @@
 INCLUDE PERFETTO MODULE atom.verdict;
 INCLUDE PERFETTO MODULE atom.stagefit;
 INCLUDE PERFETTO MODULE atom.agentx;
+INCLUDE PERFETTO MODULE atom.thresholds;
 
 -- Every head scrape per producer node (also the import's pad before and after the window): passes, new
--- and context tokens in (ts_prev, ts].
+-- and context tokens in [ts, ts_next).
 CREATE PERFETTO TABLE atom_cap_head_scrape(
-  node STRING, ts LONG, ts_prev LONG, dt DOUBLE, passes DOUBLE, tok DOUBLE, ctx DOUBLE, in_window BOOL
+  node STRING, ts LONG, ts_next LONG, dt DOUBLE, passes DOUBLE, tok DOUBLE, ctx DOUBLE, in_window BOOL
 ) AS
 WITH r AS (
-  SELECT node, ts, max(ts_prev) AS ts_prev,
+  SELECT node, ts, min(ts_next) AS ts_next,
     max(iif(track = 'prefill passes/s', value, NULL)) AS pps,
     max(iif(track = 'prefill computed tok/s', value, NULL)) AS tps,
     max(iif(track = 'prefill context tok/s', value, NULL)) AS cps
@@ -36,20 +37,20 @@ WITH r AS (
     AND track IN ('prefill passes/s', 'prefill computed tok/s', 'prefill context tok/s')
   GROUP BY node, ts
 )
-SELECT r.node, r.ts, r.ts_prev, (r.ts - r.ts_prev) / 1e9 AS dt, r.pps * (r.ts - r.ts_prev) / 1e9 AS passes,
-  r.tps * (r.ts - r.ts_prev) / 1e9 AS tok, r.cps * (r.ts - r.ts_prev) / 1e9 AS ctx,
-  r.ts_prev >= w.ts AND r.ts <= w.ts_end AS in_window
+SELECT r.node, r.ts, r.ts_next, (r.ts_next - r.ts) / 1e9 AS dt, r.pps * (r.ts_next - r.ts) / 1e9 AS passes,
+  r.tps * (r.ts_next - r.ts) / 1e9 AS tok, r.cps * (r.ts_next - r.ts) / 1e9 AS ctx,
+  r.ts >= w.ts AND r.ts_next <= w.ts_end AS in_window
 FROM r, atom_window w
-WHERE r.ts_prev IS NOT NULL AND r.pps IS NOT NULL AND r.tps IS NOT NULL
+WHERE r.ts_next IS NOT NULL AND r.pps IS NOT NULL AND r.tps IS NOT NULL
 ORDER BY r.node, r.ts;
 
 -- Every scrape of each producer node's PP stages: device compute / upstream wait shares and steps in
--- (ts_prev, ts] (capacity.py counts the steps from the first scrape to align them FIFO to the per-pass log).
+-- [ts, ts_next) (capacity.py counts the steps from the first scrape to align them FIFO to the per-pass log).
 CREATE PERFETTO TABLE atom_cap_stage_scrape(
-  node STRING, stage LONG, ts LONG, ts_prev LONG, dt DOUBLE, f DOUBLE, r DOUBLE, steps DOUBLE, in_window BOOL
+  node STRING, stage LONG, ts LONG, ts_next LONG, dt DOUBLE, f DOUBLE, r DOUBLE, steps DOUBLE, in_window BOOL
 ) AS
 WITH s AS (
-  SELECT node, CAST(substr(role, 10, instr(role, ' (') - 10) AS INT) AS stage, ts, max(ts_prev) AS ts_prev,
+  SELECT node, CAST(substr(role, 10, instr(role, ' (') - 10) AS INT) AS stage, ts, min(ts_next) AS ts_next,
     max(iif(track = 'device: compute share', value, NULL)) AS f,
     max(iif(track = 'device: upstream wait share', value, NULL)) AS r,
     max(iif(track = 'steps/s', value, NULL)) AS sps
@@ -58,10 +59,10 @@ WITH s AS (
     AND track IN ('device: compute share', 'device: upstream wait share', 'steps/s')
   GROUP BY node, role, ts
 )
-SELECT s.node, s.stage, s.ts, s.ts_prev, (s.ts - s.ts_prev) / 1e9 AS dt, s.f, s.r, s.sps * (s.ts - s.ts_prev) / 1e9 AS steps,
-  s.ts_prev >= w.ts AND s.ts <= w.ts_end AS in_window
+SELECT s.node, s.stage, s.ts, s.ts_next, (s.ts_next - s.ts) / 1e9 AS dt, s.f, s.r, s.sps * (s.ts_next - s.ts) / 1e9 AS steps,
+  s.ts >= w.ts AND s.ts_next <= w.ts_end AS in_window
 FROM s, atom_window w
-WHERE s.ts_prev IS NOT NULL AND s.f IS NOT NULL AND s.sps IS NOT NULL
+WHERE s.ts_next IS NOT NULL AND s.f IS NOT NULL AND s.sps IS NOT NULL
 ORDER BY s.node, s.stage, s.ts;
 
 -- Per PP stage over the window: F, R, X = 1 - F - R, GPU s, steps, GPU ms/step, GPU us per new token
@@ -182,7 +183,7 @@ FROM atom_cap_a
 UNION ALL
 SELECT 1801, 'capacity', printf('stage %d pass time (30 s fit)', f.stage),
   printf('%.1f ms + %.3f us/new tok + %.1f ns/ctx tok; R2 %.3f', f.a_ms, f.b_us, f.c_ns, f.r2),
-  iif(f.r2 < 0.8, 'POOR FIT (R2 < 0.8): the stage''s time does not follow its tokens; ', '')
+  iif(f.r2 < atom_th('fit_r2'), printf('POOR FIT (R2 < %g): the stage''s time does not follow its tokens; ', atom_th('fit_r2')), '')
     || printf('%d intervals; a +- %.1f ms, b +- %.3f us; tok/step %,d..%,d, ctx/step %,d..%,d (valid there); '
     || 'corr(tok, ctx) %.2f', f.n, f.se_a_ms, f.se_b_us, CAST(f.tok_min AS INT), CAST(f.tok_max AS INT),
     CAST(f.ctx_min AS INT), CAST(f.ctx_max AS INT), f.corr_tok_ctx)

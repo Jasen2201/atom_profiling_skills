@@ -42,14 +42,15 @@ import statistics
 from bisect import bisect_left, bisect_right
 from pathlib import Path
 
-from hostview.query import _rows, _tp
+from hostview.query import _rows, _tp, thresholds
 from hostview.stagefit import token_budget
 
 LEDGER_VERSION = 1
 FULL_STEP_TOK = 16384.0  # a step's tokens when the run does not say (older builds)
 LAG_SCAN = (-8, 40)  # in-flight passes scanned for the FIFO alignment (below 0: the log's 1 s stamps)
 DECODE_FIT_FROM = 0.75  # the decode slope is fitted on intervals at >= this share of the node's mean batch
-FIT_MIN_R2 = 0.8  # a stage's pass-time fit below this R2 does not predict its time: no C, B2 or wall split from it
+# a stage's pass-time fit below this R2 does not predict its time: no C, B2 or wall split from it
+FIT_MIN_R2 = thresholds()["fit_r2"]
 FED_R = 0.01  # fed: the binding stage waited on its upstream under this share of an interval ...
 FED_TOK = 0.75  # ... and the passes carried at least this share of a full step on average
 FED_MIN_S = 60.0  # seconds of fed intervals the reachable F needs
@@ -60,7 +61,7 @@ REPLY_LAG = 1  # the head forms pass j after stage 0 took pass j - REPLY_LAG
 DISPATCH_S = 0.002  # head -> stage 0 dispatch (E)
 RETURN_S = 0.005  # last stage -> head completion (E)
 KNEE_BAND = 0.05  # C within this share of the knee range reads "at the knee"
-STORE_SHORT = 0.95  # the verdict's V3: usable / planned below this is a shrunk Store
+STORE_SHORT = thresholds()["store_usable_share"]  # the verdict's V3: usable / planned below this is a shrunk Store
 
 _PASS = re.compile(r"\[\w+ (\d\d):(\d\d):(\d\d)\] Scheduled prefill batch: (\d+) reqs, (\d+) new tokens "
                    r"\(done: \[([^\]]*)\], new: \[([^\]]*)\]\)")
@@ -648,8 +649,8 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
     hp = sum(h["passes"] for h in head_win.values())
     ht = sum(h["tok"] for h in head_win.values())
     w = _rows(tp, "SELECT ts, ts_end FROM atom_window")[0]
-    t_lo = min([h["ts_prev"] for h in head_all] + [w["ts"]]) / 1e9 - 1
-    t_hi = max([h["ts"] for h in head_all] + [w["ts_end"]]) / 1e9 + 1
+    t_lo = min([h["ts"] for h in head_all] + [w["ts"]]) / 1e9 - 1
+    t_hi = max([h["ts_next"] for h in head_all] + [w["ts_end"]]) / 1e9 + 1
     passes, psrc = log_passes(run, t_lo, t_hi, point)
     win_passes = [p for p in passes if w["ts"] / 1e9 <= p[0] < w["ts_end"] / 1e9]
     bsrc = "given"
@@ -677,7 +678,7 @@ def ledger(tp, run_dir: str | None = None, *, budget: float | None = None, hop_u
 
     # part 1: pass time
     fits: dict[str, dict] = {}
-    origin_ts = min(r["ts_prev"] for r in st_all) if st_all else None
+    origin_ts = min(r["ts"] for r in st_all) if st_all else None
     if passes and origin_ts is not None:
         i0 = float(bisect_right([p[0] for p in passes], origin_ts / 1e9))
         for kind, col in ((POS, 4), (CTX, 2)):

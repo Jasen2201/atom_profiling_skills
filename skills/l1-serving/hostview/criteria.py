@@ -23,6 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from hostview import coverage as cov
+from hostview.query import thresholds
 
 FLAGS = ("kernel", "structural", "validity")  # never decides; listed apart (a topology lever); a confound, never a lever
 NEEDS = (*cov.FAMILY_KEY, "spans")
@@ -34,7 +35,7 @@ class Row:
     group: str  # V, P, D, S, C
     role: str  # producer, decode, system, demand
     scope: str  # the scope of the row when no input made it
-    target: str | None  # the target's name in atom_threshold; None: no target of its own
+    target: str | None  # the target's name in atom_threshold (its other parts: <name>.<part>); None: no target
     needs: tuple[str, ...] = ()  # coverage keys (or 'spans') whose absence leaves the row with no value
     flags: tuple[str, ...] = ()  # of FLAGS
     lever: tuple[str, ...] | str = ()  # register topic words (a row whose text holds one is a lever), or a fixed text
@@ -62,7 +63,8 @@ NONE = (None, "")
 
 
 def _p1(k, c):
-    return (k.stage(0.95 - k.fb), "binding stage F to 0.95") if k.prod else NONE
+    f = thresholds()["stage_f"]
+    return (k.stage(f - k.fb), f"binding stage F to {f:g}") if k.prod else NONE
 
 
 def _p2(k, c):  # in full, not an upper bound: a rebalanced layer split realized 0.87 of the model
@@ -92,7 +94,7 @@ def _p6(k, c):
 
 
 def _p7(k, c):
-    if not (k.prod and c.value is not None and float(c.value) > 1.03):
+    if not (k.prod and c.value is not None and float(c.value) > thresholds()["per_token_vs_reference"]):
         return NONE
     return k.tok * (float(c.value) - 1), "binding stages at the reference's per-token time"
 
@@ -275,7 +277,7 @@ CRITERIA: tuple[Row, ...] = (
     Row("P11", "P", "producer", "producer", "head_gil_off_cpu", _SPANS_P),
     Row("P12", "P", "producer", "producer", "head_blocks", _SPANS_P),
     Row("D1", "D", "decode", "decode", "decode_gpu_active", _DEC, gain=_d1),
-    Row("D2", "D", "decode", "decode", None, _DEC, ("kernel",)),
+    Row("D2", "D", "decode", "decode", "collective_waits", _DEC, ("kernel",)),
     Row("D3", "D", "decode", "decode", "padding_share", _DEC, gain=_d3),
     Row("D4", "D", "decode", "decode", "decode_host_gap", _DEC, gain=_d4),
     Row("D5", "D", "decode", "decode", "parked_share", _DEC, lever=("交接塌陷",), gain=_d5, handoff=6),
@@ -296,5 +298,5 @@ CRITERIA: tuple[Row, ...] = (
     Row("C", "C", "demand", "client", None, ("records",), lever="raise C (a concurrency sweep)", gain=_c,
         instead_of="S9"),
     Row("S9", "S", "system", "spare", "spare_share", ("pp-stage", "forward-steps"), ("structural",),
-        lever="topology (P:D ratio)", gain=_s9, unmade_target="<= 0.15"),
+        lever="topology (P:D ratio)", gain=_s9, unmade_target=f"<= {thresholds()['spare_share']:g}"),
 )
