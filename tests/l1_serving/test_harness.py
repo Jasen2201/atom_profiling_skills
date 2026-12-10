@@ -11,6 +11,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -82,23 +83,19 @@ def test_spec_refuses_unknown_keys_and_the_removed_modes(H, env):
     assert s["run"]["dir"].endswith("sysprof-20260101T000000Z") and s["nodes"][0]["run_dir"] == s["run"]["dir"]
 
 
-def test_plan_counts_gpus_per_server_and_the_gate_exits_3(H, env, capsys):
-    m = "atom.entrypoints.openai_server"
-    d = hf.fast(env["runs"], env["t"], gate={"confirm": "ask"}, load={"url": "http://h:1"}, servers=[
-        {"name": "a", "role": "prefill", "url": "http://h:1"}, {"name": "b", "role": "decode", "url": "http://h:2"},
-        {"name": "c", "role": "decode", "url": "http://h:3"}])
-    spec = H.spec.parse(tomllib.loads(H.spec.dump(d)))
-    found = {"a": {"argv": ["python3", "-m", m, "-tp", "4", "-pp", "2", "-dp", "2"]},
-             "b": {"argv": ["python3", "-m", m, "-tp", "8", "-dp", "8", "--enable-dp-attention"]}}
-    rows = {r["server"]: (r["gpus"], r["source"]) for r in H.plan.gpu_rows(spec, found)}
-    assert rows == {"a": (16, "running process argv"), "b": (8, "running process argv"),
-                    "c": (None, "not measured: no argv (no process on the url's port)")}
+def test_plan_reads_the_spec_alone_and_the_gate_exits_3(H, env, capsys):
+    reached = env["tmp"] / "reached"  # the host's prefix leaves it on any command run there
+    d = hf.fast(env["runs"], env["t"], gate={"confirm": "ask"}, load={"url": "http://h:1"},
+                hosts=[{"name": "A", "exec": ["sh", "-c", f"touch {reached}"]}], nodes=[{"name": "N0", "host": "A"}],
+                servers=[{"name": "a", "role": "prefill", "url": "http://h:1"},
+                         {"name": "b", "role": "decode", "url": "http://h:2"}])
     path = hf.write(env["tmp"] / "spec.toml", d)
-    assert H.cli.main(["plan", str(path), "--no-probe"]) == 3
-    assert "gate: not confirmed" in capsys.readouterr().out
+    assert H.cli.main(["plan", str(path)]) == 3
+    out = capsys.readouterr().out
+    assert "gate: not confirmed" in out and "collector on node N0" in out and not reached.exists()
     assert H.cli.main(["observe", str(path), "--point", "C2"]) == 3 and not env["runs"].exists()  # nothing created
     d["gate"] = {"confirm": "given", "authority": "the task said so"}
-    assert H.cli.main(["plan", hf.write(path, d).as_posix(), "--no-probe"]) == 0
+    assert H.cli.main(["plan", hf.write(path, d).as_posix()]) == 0
     assert "gate: confirmed by the task: the task said so" in capsys.readouterr().out
 
 
@@ -129,12 +126,25 @@ def hook_env(H, capsys, spans_root: Path, node: str) -> dict:
     return out
 
 
-def users_aiperf(t: dict, port: int, out: Path, delay_s: float) -> subprocess.Popen:
-    """The user's AIPerf: C=4 for 2 s against the server on ``port``, its artifacts in ``out``."""
-    return subprocess.Popen([*t["aiperf"], "profile", "--url", f"http://127.0.0.1:{port}", "--concurrency", "4",
-                             "--benchmark-duration", "2", "--output-artifact-dir", str(out)],
-                            env=dict(os.environ, FAKE_AIPERF_DELAY=str(delay_s)), stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+def users_aiperf(t: dict, port: int, out: Path, runs: Path) -> tuple[threading.Thread, list]:
+    """The user's AIPerf: C=4 for 2 s against the server on ``port``, its artifacts in ``out``, started in a thread
+    once the run under ``runs`` waits for it (its log marks taken). Returns the thread and the list its exit code
+    lands in."""
+    rc = []
+
+    def go():
+        end = time.time() + 120
+        while not ((st := next(runs.glob("sysprof-*/state.json"), None)) and "aiperf_started" in rj(st)):
+            if time.time() > end:
+                return
+            time.sleep(0.1)
+        rc.append(subprocess.run([*t["aiperf"], "profile", "--url", f"http://127.0.0.1:{port}", "--concurrency", "4",
+                                  "--benchmark-duration", "2", "--output-artifact-dir", str(out)],
+                                 capture_output=True, timeout=60, check=False).returncode)
+
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    return th, rc
 
 
 def test_observe_through_ssh_then_analyze(H, env, capsys, tp_bin):
@@ -154,25 +164,27 @@ def test_observe_through_ssh_then_analyze(H, env, capsys, tp_bin):
                               "log_exec": ["cat", str(log1)]}],
                     load={"url": f"http://127.0.0.1:{p0}"})
         spec = hf.write(env["tmp"] / "observe.toml", d)
-        assert H.cli.main(["check", str(spec)]) == 0
-        out = capsys.readouterr().out
-        assert "[ok] srv0 hook: armed" in out and "hook not armed on srv1" in out and "[ok] srv0 Python" in out
-        assert "[ok] host A Python" in out and "[ok] srv0 log: fd 1 -> " + str(log0) in out
-        assert "[ok] GPU telemetry A: 2 GPUs readable: 0000:05:00.0, 0000:15:00.0" in out
-        assert H.cli.main(["plan", str(spec), "--growth-s", "0.5"]) == 0  # confirm = given: no gate exit
-        out = capsys.readouterr().out
-        assert "GPUs: 2 in all" in out and "running process argv" in out and "disk N0 at " + hook[
-            "ATOM_SYSPROF_SPANS_DIR"] in out and "gate: confirmed by the task" in out
+        assert H.cli.main(["plan", str(spec)]) == 0  # confirm = given: no gate exit
+        assert "gate: confirmed by the task" in capsys.readouterr().out
         init = env["tmp"] / "init.toml"
         assert H.cli.main(["init", "--discover", "local", "-o", str(init)]) == 0
+        assert "analysis: perfetto" in capsys.readouterr().out
         drafted = {x["url"]: x for x in tomllib.loads(init.read_text())["server"]}
         assert drafted[f"http://127.0.0.1:{p0}"]["log"] == str(log0)
         assert drafted[f"http://127.0.0.1:{p1}"]["role"] == "standalone"
         adir = env["tmp"] / "aiperf"
-        aiperf = users_aiperf(t, p0, adir, 3)
-        rc = H.cli.main(["observe", str(spec), "--point", "C4", "--aiperf-dir", str(adir), "--wait-s", "120"])
-        assert rc == 0, capsys.readouterr().out
-        assert aiperf.wait(timeout=60) == 0
+        aiperf, aiperf_rc = users_aiperf(t, p0, adir, runs)
+        rc = H.cli.main(["observe", str(spec), "--point", "C4", "--aiperf-dir", str(adir), "--wait-s", "120",
+                         "--growth-s", "0.5"])
+        out = capsys.readouterr().out
+        assert rc == 0, out
+        assert "[ok] srv0 hook: armed" in out and "hook not armed on srv1" in out and "[ok] srv0 Python" in out
+        assert "[ok] host A Python" in out and "[ok] srv0 log: fd 1 -> " + str(log0) in out
+        assert "[ok] GPU telemetry A: 2 GPUs readable: 0000:05:00.0, 0000:15:00.0" in out
+        assert "[ok] srv0 GPUs: 1 (tp 1 x pp 1 x dp 1; running process argv)" in out and "[ok] GPUs: 2 in all" in out
+        assert "disk N0: " + hook["ATOM_SYSPROF_SPANS_DIR"] in out
+        aiperf.join(60)
+        assert aiperf_rc == [0]
         run = run_dir(runs)
         m = rj(run / "run.json")
         assert (m["schema"], m["mode"], m["status"]) == ("atom.sysprof.run/1", "observe", "done")
@@ -246,13 +258,14 @@ def test_observe_without_a_shared_fs_installs_and_packs(H, env, capsys, tmp_path
                     servers=[{"name": "srv", "role": "standalone", "url": f"http://127.0.0.1:{port}",
                               "log": str(slog)}])
         spec = hf.write(tmp_path / "o.toml", d)
-        aiperf = users_aiperf(t, port, far / "points/C4/aiperf", 5)
+        aiperf, _ = users_aiperf(t, port, far / "points/C4/aiperf", runs)
         rc = H.cli.main(["observe", str(spec), "--point", "C4", "--wait-s", "120"])
         out = capsys.readouterr().out
-        aiperf.wait(timeout=60)
+        aiperf.join(60)
     finally:
         hf.stop(srv)
     assert rc == 0, out
+    assert f"[note] disk N0: {far}: " in out and "spans growth not measured" in out  # no spans dir: free space alone
     run = run_dir(runs)
     m = rj(run / "run.json")
     assert m["status"] == "done" and any(i["kind"] == "install" for i in m["intrusions"])
@@ -274,7 +287,8 @@ def test_pack_reads_both_pipes_so_a_one_page_pipe_cannot_stall_it(tmp_path):
 
     far = tmp_path / "far"
     (far / "runtime").mkdir(parents=True)
-    (far / "runtime" / transport.AGENT).write_bytes((transport.RUNTIME / transport.AGENT).read_bytes())
+    for p in transport.RUNTIME.glob("*.py"):  # the agent imports its siblings
+        (far / "runtime" / p.name).write_bytes(p.read_bytes())
     # a size whose archive the reading side finishes 8 KiB before the agent has written its end padding
     (far / "points" / "C4").mkdir(parents=True)
     (far / "points" / "C4" / "f.bin").write_bytes(os.urandom(8192))
@@ -291,7 +305,17 @@ def test_pack_reads_both_pipes_so_a_one_page_pipe_cannot_stall_it(tmp_path):
         assert (tmp_path / case / "points/C4/f.bin").read_bytes() == (far / "points/C4/f.bin").read_bytes()
 
 
-def test_check_refuses_a_role_mismatch(H, env, capsys, tmp_path):
+def test_install_gives_up_on_a_place_that_never_answers(tmp_path):
+    from hostview.harness import transport
+
+    w = transport.Where("A", [sys.executable, "-c", "import time; time.sleep(30)"], sys.executable, str(tmp_path))
+    t0 = time.monotonic()
+    with pytest.raises(transport.AgentError, match="timed out after 1"):
+        w.install([transport.RUNTIME / transport.AGENT], timeout=1)
+    assert time.monotonic() - t0 < 10
+
+
+def test_the_pre_check_refuses_a_role_mismatch_before_any_observer(H, env, capsys, tmp_path):
     port = hf.free_port()
     srv = hf.start_server(env["tree"], port, tmp_path / "srv.log",
                           kv=json.dumps({"kv_connector": "mooncake", "kv_role": "kv_consumer"}))
@@ -299,10 +323,12 @@ def test_check_refuses_a_role_mismatch(H, env, capsys, tmp_path):
         gpus = str(hf.fake_gpus(tmp_path / "gpus"))
         d = hf.fast(env["runs"], env["t"], hosts=[{"name": "A", "exec": [], "sysfs": gpus}],
                     servers=[{"name": "p", "role": "prefill", "url": f"http://127.0.0.1:{port}"}])
-        assert H.cli.main(["check", str(hf.write(tmp_path / "c.toml", d))]) == 1
+        assert H.cli.main(["observe", str(hf.write(tmp_path / "c.toml", d)), "--point", "C2"]) == 1
         assert "[REFUSED] p role: spec prefill, argv decode: refused" in capsys.readouterr().out
     finally:
         hf.stop(srv)
+    m = rj(run_dir(env["runs"]) / "run.json")
+    assert m["status"] == "stopped" and m["observers"] == [] and "pre-check refused: p role" in m["notes"][-1]
 
 
 def test_down_tears_an_observe_run_down(H, env, tmp_path):
