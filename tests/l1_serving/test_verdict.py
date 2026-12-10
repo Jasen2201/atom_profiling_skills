@@ -435,7 +435,7 @@ def test_s4_queue_vs_write_sources_in_order():
     ok, txt, src = verdict._pd_queue_write(v, {}, {}, by_tp)
     assert ok is None and src.endswith("spans: no send paired with a listener submit span; the queues there come from "
                                        "the tracepoints (read above)")
-    c = verdict._s4(v, {"summary": {"pd_util_max": 0.5}}, {}, spans)
+    c = verdict._s4(v, {"summary": {"pd_util_max": 0.5}}, spans)
     assert c.passed is False and "queue vs send per stage (mean): worst stage 0 9.0 vs 3.0 ms" in c.note
     assert "(source: spans (atom_pd_send_summary" in c.note
 
@@ -478,7 +478,7 @@ def _s4_verdict(verdict, tp_rows: list[dict]):
     v.producer = {"handoff": {"finished_per_s": 5.0, "deferred_free": None}, "segments": {}}
     verdict._hold(v, {"legs": {"send": 1.0}, "pdsend": []})
     v.tp = {"source": "run trace", "pd_send": tp_rows}
-    v.criteria.append(verdict._s4(v, {"summary": {"pd_util_max": 0.4}}, {}, None))
+    v.criteria.append(verdict._s4(v, {"summary": {"pd_util_max": 0.4}}, None))
     verdict._tp_criteria(v)
     return v
 
@@ -527,10 +527,9 @@ def test_engine_family_causes():
         x.schema, x.coverage = schema, cov
         return x
 
-    kit = verdict._engine_why(v("kit", {}), "prefill-admission")
-    assert kit == ("not measured: needs atom:prefill_admission_stops_total, atom:prefill_admission_gate_seconds_total "
-                   "(ROCm/ATOM#4369 (open)); absent from the scrape: the engine build lacks it or the kit's "
-                   "keep-list drops it")
+    no_row = verdict._engine_why(v("skill", {}), "prefill-admission")
+    assert no_row == ("not measured: needs atom:prefill_admission_stops_total, atom:prefill_admission_gate_seconds_total "
+                      "(ROCm/ATOM#4369 (open)); no coverage row of it in the trace")
     mpr = "not measured: needs atom:pd_send_phase_seconds (x); this ATOM build does not export it"
     assert verdict._engine_why(v("skill", {("pd-send-phase", "prefill"): mpr}), "pd-send-phase") == mpr
     re_import = verdict._engine_why(v("skill", {("pp-stage", "prefill"): "present"}), "pp-stage")
@@ -572,6 +571,20 @@ def test_no_store_is_not_applicable():
     v3, v4 = verdict._store_validity(x)
     assert (v3.id, v3.note, v3.passed) == ("V3", "not applicable: no Store in the deployment", None)
     assert (v4.id, v4.note, v4.passed) == ("V4", "not applicable: no Store in the deployment", None)
+
+
+def test_v4_judges_stranded_objects_against_the_stores_puts():
+    from hostview import verdict
+
+    x = verdict.Verdict(run="", point="", binding_role="", binding_why="", gpu_bound="", first_fail=None)
+    x.store = {"capacity": {}, "stranded_objects": 70, "lookups": 900, "uneven": 12, "deployed": True,
+               "lookups_source": "trace (atom.store_lookups)", "puts_per_min": 1000.0}
+    v4 = verdict._store_validity(x)[1]
+    assert (v4.id, v4.value, v4.passed, v4.confidence) == ("V4", 0.07, True, "M")
+    assert v4.note == ("70 objects present on some ranks past an uneven hit (unusable); 1,000 objects written per "
+                       "minute; 12 uneven of 900 lookups")
+    x.store["puts_per_min"] = 70 / (verdict.STRANDED_OK * 2)
+    assert verdict._store_validity(x)[1].passed is False
 
 
 def test_store_load_text_names_what_the_load_lines_lack():
@@ -646,7 +659,8 @@ def test_the_fallback_summary_is_the_agents():
 
 
 def test_decode_steps_pick_dp_rank_0_then_the_stand_in():
-    from hostview.legacy.kit_run import STEPS_STAND_IN, RunImporter, Sample
+    from hostview.export.importer import RunImporter, Sample
+    from hostview.export.tracks import STEPS_STAND_IN
 
     fwd = {'atom:forward_steps_total{model="target",phase="decode",dp_rank="0"}': 10.0,
            'atom:forward_steps_total{model="target",phase="decode",dp_rank="1"}': 12.0,

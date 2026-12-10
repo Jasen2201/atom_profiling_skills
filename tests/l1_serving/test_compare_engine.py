@@ -18,7 +18,7 @@ def cmp(sp, tp_bin, tmp_path):
     compare = sp.load("hostview.compare")
 
     def run(name: str, **kw):
-        return compare.load(st.build(tmp_path / f"{name}.pftrace", **kw), name, kit=False)
+        return compare.load(st.build(tmp_path / f"{name}.pftrace", **kw), name)
 
     return compare, run
 
@@ -83,9 +83,38 @@ def test_config_diff_from_launch_snapshots(cmp):
     assert cfg is None and notes == ["config not read: no launch snapshot for decode0"]
     ix = compare.Index(compare.diff(a, c, 0.03), a, c)
     assert compare.attribution(ix, 0.03)["config"] is None
-    k = run("k", run_schema="")  # a kit trace: its sweep env against a launch snapshot is not attributed
-    cfg, _inst, notes = compare._config_diff(k, a)
-    assert cfg is None and notes[0] == "config sources differ (kit env vs launch snapshot): env diff not attributed"
+
+
+def test_the_binding_stages_band_needs_one_pp_partition(sp):
+    """The producer band reads the stage fit's binding stages only when both producers launched with one PP layer
+    split (VLLM_PP_LAYER_PARTITION and the PP size), else the busiest stage, saying why."""
+    import json
+    import shlex
+
+    compare = sp.load("hostview.compare")
+    fit = {"ratio": 1.0, "half": 0.01, "n": 20}
+
+    def run(label: str, env: dict | None, pp: str = "2"):
+        r = compare.Run(path=label, label=label)
+        r.norm["producer"] = {"t1": fit, "t1_stages": [1], "busiest": fit, "host": "h"}
+        if env is not None:
+            r.norm["launch"] = {"prefill": {"kind": "server", "role": "prefill", "name": "prefill",
+                                            "argv": shlex.join(ARGV + ["-pp", pp]), "env": json.dumps(env)}}
+        return r
+
+    def measure(a, b) -> str:
+        (band,) = compare._bands(a, b, [], [])
+        return band.measure
+
+    split = {"VLLM_PP_LAYER_PARTITION": "31,30"}
+    one = "stage fit, binding stages [1], median of 30 s intervals"
+    assert measure(run("a", split), run("b", split)) == one
+    assert measure(run("a", {}), run("b", {})) == one  # both ATOM's even split
+    changed = "stage fit, busiest stage, median of 30 s intervals: the PP partition changed"
+    assert measure(run("a", split), run("b", {})) == changed
+    assert measure(run("a", {}), run("b", {}, pp="4")) == changed
+    assert measure(run("a", split), run("b", None)) == ("stage fit, busiest stage, median of 30 s intervals: the PP "
+                                                        "partition was not read (no launch snapshot of the producer)")
 
 
 def test_node_roles_cover_aggregated_nodes_and_server_keys(sp):
