@@ -17,6 +17,12 @@ counts failed KV transfers from the PD servers' logs, requests AIPerf
 cancelled from its log, and empty replies from its records; a count whose
 input was not given is null. Its keys are named as in the L1 findings block.
 
+With a host view (`<out>/host/host.json`, which `hostview analyze` writes)
+no Chrome file is written: the breakdown carries that block whole as
+`host`, its `trace` is the timeline, its `l2_target` picks the L2 handoff,
+and KV-transfer failures are the host view's count over every server log
+of the recording (`<run_dir>/host/logs/`), so `--decode-log` is refused.
+
 Each offset is the `offset_us` that `clock_offset` recorded for the host the
 input came from; it is subtracted from every time of that input as it loads,
 so both inputs sit on this host's clock.
@@ -40,6 +46,8 @@ from atomprof import atom_root  # noqa: E402
 COUNTER_PID = 2
 ANOMALY_FACTOR = 2.0
 L2_WINDOW_S = 4
+REGIME = {"decode": ("decode_batch_size", "decode_context_tokens"),  # an L2 target's step regime panels
+          "prefill": ("prefill_batch_tokens", "prefill_context_tokens")}
 # ATOM's request-level lines for a failed KV transfer, on the decode (consumer) and the prefill (producer) side,
 # logged once per TP rank; the request id is the one group that matched. Sub-request lines (a block, a slot) are
 # not here: whether each ends in a request-level line is not known.
@@ -76,6 +84,16 @@ def points(series, stat="mean", span=None):
     """Non-null (t, v) of a statistic, only those with t inside `span` (lo, hi) when given."""
     return [(t, v) for t, v in series.get(stat) or []
             if v is not None and (span is None or span[0] <= t <= span[1])]
+
+
+def panel_series(panels):
+    """(track name '<panel> <statistic> [<instance>]', unit, points) per panel, instance and statistic with points:
+    the host view's report-data counter tracks."""
+    for panel in panels:
+        for instance, series in bundles(panel):
+            for stat in series:
+                if pts := points(series, stat):
+                    yield f"{panel['id']} {stat} [{instance}]", panel.get("unit") or "", pts
 
 
 def mean(pts):
@@ -234,6 +252,15 @@ def failures(records, pd, logs=(), aiperf_log=None, phase="profiling", window=No
             "empty_replies": empty}
 
 
+def host_kv_transfer(recording):
+    """KV-transfer failures as the host view of a recording (`<run_dir>/host`) counts them, its phase summary's
+    `events.kv_transfer`: over the server logs it reads, dated on its clocks, inside its window. None when it read
+    no log (it skips one in ATOM_LOG_MORE's format) or the run is aggregated."""
+    from hostview.runsrc import PHASE, SkillRun  # hostview imports this module: only the host view path needs it
+
+    return (SkillRun(recording).point(PHASE)["events"] or {}).get("kv_transfer")
+
+
 def roles(panels):
     """(prefill role, decode role, PD?) of a report: `api_ttft` exists only when aggregated."""
     if "api_ttft" in panels:
@@ -336,24 +363,39 @@ def anomalies(report):
     return sorted(windows, key=lambda w: w["start_us"])
 
 
-def l2_handoff(report, span=None):
-    """The decode role's instance with the longest mean forward step, as an L2 target.
+def l2_handoff(report, span=None, target=None):
+    """An L2 target: the host view's `target` (its `l2_target`: role, instance, reason, stage) when given, else the
+    decode role's instance with the longest mean forward step. The target's role names the report's own role: a
+    standalone server is the decode role.
 
-    Means and medians cover the report points inside `span` (`means_window`).
+    Baseline and regime come from the instance's own panels; means and medians cover the report points inside
+    `span` (`means_window`). ValueError when the target's instance has no forward step there.
     """
     panels = {p["id"]: p for p in report["panels"]}
-    _, dec, _ = roles(panels)
-    fwd = panels[f"{dec}_gpu_forward"]
-    means = [(mean(points(s, span=span)), i) for i, s in bundles(fwd)]
-    baseline, instance = max((v, i) for v, i in means if v is not None)
-    regime = {"kind": "decode"}
-    for rid in ("decode_batch_size", "decode_context_tokens"):
+    pre, dec, _ = roles(panels)
+    role = {"prefill": pre, "decode": dec}[target["role"]] if target else dec
+    fwd = dict(bundles(panels[f"{role}_gpu_forward"]))
+    if target:
+        instance = target["instance"]
+        baseline = mean(points(fwd.get(instance) or {}, span=span))
+        if baseline is None:
+            raise ValueError(f"host.l2_target: {role} instance {instance} has no {role}_gpu_forward points "
+                             f"within {span} in report-data")
+    else:
+        means = [(mean(points(s, span=span)), i) for i, s in fwd.items()]
+        baseline, instance = max((v, i) for v, i in means if v is not None)
+    kind = "prefill" if role == "prefill" else "decode"
+    regime = {"kind": kind}
+    for rid in REGIME[kind]:
         if rid in panels:
             src = dict(bundles(panels[rid])).get(instance) or panels[rid].get("series") or {}
             vals = [v for _, v in points(src, span=span)]
             regime[rid] = statistics.median(vals) if vals else None
-    return {"role": dec, "instance": instance, "suggested_window_s": L2_WINDOW_S,
-            "step_regime": regime, "baseline_forward_ms": baseline}
+    out = {"role": role, "instance": instance, "suggested_window_s": L2_WINDOW_S,
+           "step_regime": regime, "baseline_forward_ms": baseline}
+    if target:
+        out.update(reason=target["reason"], stage=target["stage"])
+    return out
 
 
 def main(argv=None):
@@ -370,28 +412,43 @@ def main(argv=None):
     ap.add_argument("--chunked-transfer", action="store_true",
                     help="PD prefill uses Mooncake chunked transfer: routing excludes prefill TTFT")
     ap.add_argument("--decode-log", type=Path, action="append", default=[],
-                    help="a PD server's log, prefill or decode, covering this run alone (repeatable)")
+                    help="a PD server's log, prefill or decode, covering this run alone (repeatable; "
+                         "not with a host view, whose server logs L1 reads)")
     ap.add_argument("--aiperf-log", type=Path, help="AIPerf's <artifact dir>/logs/aiperf.log")
     args = ap.parse_args(argv)
     phase = None if args.phase == "all" else args.phase
+    host_json = args.out / "host" / "host.json"
+    host = json.loads(host_json.read_text()) if host_json.is_file() else None
+    recording = args.out.parent / "host"
+    if host is not None and args.decode_log:
+        ap.error(f"--decode-log: {host_json} exists, so L1 reads every server log of the recording, "
+                 f"{recording / 'logs'}/")
 
     records = shift_records(load_converter().load_records(args.aiperf), args.aiperf_offset_us)
     report = shift_report(json.loads(args.report.read_text()), args.report_offset_us)
     args.out.mkdir(parents=True, exist_ok=True)
-    timeline = args.out / "l1_timeline.json.gz"
-    with gzip.open(timeline, "wt") as f:
-        json.dump(build_timeline(records, report, phase), f, separators=(",", ":"))
+    if host is None:
+        timeline = args.out / "l1_timeline.json.gz"
+        with gzip.open(timeline, "wt") as f:
+            json.dump(build_timeline(records, report, phase), f, separators=(",", ":"))
+        rel = f"{args.out.name}/{timeline.name}"
+        logs = [untimed(p) for p in args.decode_log]
+    else:
+        rel, logs = host["trace"], ()
 
     span = means_window(report, records, phase)
     e2e, verdict = breakdown(report, span, args.chunked_transfer)
     e2e["means_window_s"] = span and list(span)
     e2e["throughput"] = throughput(records, phase)
     pd = roles({p["id"] for p in report["panels"]})[2]
-    e2e["failures"] = failures(records, pd, [untimed(p) for p in args.decode_log], args.aiperf_log, phase)
-    rel = f"{args.out.name}/{timeline.name}"
+    e2e["failures"] = failures(records, pd, logs, args.aiperf_log, phase)
+    if host is not None:
+        e2e["failures"]["kv_transfer"] = host_kv_transfer(recording)
     out = {"timeline": rel, "e2e": e2e, "forward_verdict": verdict,
-           "l2_handoff": l2_handoff(report, span),
+           "l2_handoff": l2_handoff(report, span, host and host["l2_target"]),
            "viewers": [{"path": rel, "open_with": "Perfetto UI (https://ui.perfetto.dev)"}]}
+    if host is not None:
+        out["host"] = host
     if args.anomalies:
         out["anomalies"] = anomalies(report)
     text = json.dumps(out, indent=2)

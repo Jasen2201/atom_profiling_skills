@@ -2165,11 +2165,12 @@ request-level failure lines of `l1_timeline.py: KV_FAILED` and
 `<sp>/pointsum.py: REQUEST_EVENTS` together, stamped inside the window on
 its host's clock; `l1_timeline.py: failures` is the one function, and
 L1's `e2e.failures.kv_transfer`, the verdict's criterion S7 and the card read it.
-The Store taint line stays a Store count. With a host view both callers
-pass `failures` the same logs, every `host/logs/<server>.log` of the
-recording (D66): `hostview analyze` reads them, and `l1_timeline.py`,
-seeing `host.json` (D72), reads them from the run directory and refuses
-a `--decode-log` beside them, naming `host/logs/`. Without a host view,
+The Store taint line stays a Store count. With a host view the count is
+one: `pointsum` passes `failures` every `host/logs/<server>.log` of the
+recording (D66) it reads, on its clocks, inside its window, and
+`l1_timeline.py`, seeing `host.json` (D72), takes that count from the
+phase summary (`events.kv_transfer`) and refuses a `--decode-log`
+beside it, naming `host/logs/`. Without a host view,
 under PD, L1 asks for the prefill server's log too and passes both with
 `--decode-log`. Basis: code: `l1_timeline.py: failures` counts
 distinct ids over whole decode logs given as `--decode-log`,
@@ -2376,7 +2377,7 @@ beside L1's findings.
 | `verdict` | `path`, `gpu_bound`, `binding_role`, `failing` (ranked ids) |
 | `roles` | the armed roles |
 | `tp_state` | the drain header's text (`armed (...)` or why not); null without spans |
-| `records_lost` | the decoder's `lost_total`; null without spans |
+| `records_lost` | the decoder's `lost_total`; null without spans, or with spans when no drain header was read (`tp_state` starts `not measured`) |
 | `missing` | `{input, status}` per absent input, in coverage's statuses |
 | `l2_target` | D84 |
 
@@ -2393,10 +2394,11 @@ empty object the requirement says is absent.
 timeline is opened through `hostview.query`: at least one `request`
 slice, a counter track per report-data panel L1 reads, and every `ts` in
 epoch nanoseconds (1e18-1e20); `host.card` and `host.verdict.path` exist;
-a `collection` intrusion covers the recording; each `host.clocks` row has
-a method, and a null offset a method starting `not measured`; with
-`spans` true, `tp_state` is a string and `records_lost` an int; every
-`missing` status starts with one of coverage's statuses. Without `host`,
+a `collection` intrusion covers the recording's own (`host/run.json`);
+each `host.clocks` row has a method, and a null offset a method starting
+`not measured`; with `spans` true, `tp_state` is a string and
+`records_lost` an int, or null when `tp_state` starts `not measured` (no
+drain header was read); every `missing` status starts with one of coverage's statuses. Without `host`,
 as before. `accept.py sysprof` goes. Basis: D33 (check the named
 artifacts, not key presence); code: `tools/accept.py: check_l1` checks a
 Chrome timeline and `check_sysprof` carries the clock and status rules
